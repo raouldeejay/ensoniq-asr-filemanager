@@ -107,6 +107,9 @@ impl FileType {
     }
 }
 
+/// Root directory index Ensoniq uses for boot macro autoload / post-load focus.
+pub const ROOT_PRESENTATION_SLOT: u8 = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: EnsoniqName,
@@ -116,6 +119,8 @@ pub struct DirEntry {
     pub size_blocks: u32,
     pub contiguous_blocks: u32,
     pub first_block: u32,
+    /// True when this is root slot [`ROOT_PRESENTATION_SLOT`] (post-OS LOAD focus / macro slot).
+    pub is_presentation_slot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +157,8 @@ pub(crate) fn parse_dir_entry(raw: &[u8], index: u8) -> Option<DirEntry> {
         size_blocks,
         contiguous_blocks,
         first_block,
+        // Set by [`crate::fs::volume::Volume::read_dir`] for root; default false for raw parse.
+        is_presentation_slot: false,
     })
 }
 

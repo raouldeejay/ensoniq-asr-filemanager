@@ -7,12 +7,16 @@ mod file;
 mod format;
 mod volume;
 
-pub use boot_meta::{boot_advisories_for_slot5, Advisory, BootMeta};
+pub use boot_meta::{
+    boot_advisories_for_slot5, Advisory, BootMeta, PresentationRole, PresentationSlot,
+};
 pub use capacity::{
     check_capacity, classify_capacity, CapacityClass, CapacityPolicyError, Force,
     DEFAULT_FORMAT_SIZE_BYTES,
 };
-pub use dir::{DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES};
+pub use dir::{
+    DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES, ROOT_PRESENTATION_SLOT,
+};
 pub use format::{format_asr_image, AvailableSpace, FormatError, FormatReport};
 pub use volume::{Volume, VolumeError, BLOCK_SIZE};
 pub(crate) use file::read_fat_entry;

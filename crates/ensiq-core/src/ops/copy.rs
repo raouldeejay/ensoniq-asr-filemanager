@@ -108,6 +108,7 @@ pub fn copy_entry(
         size_blocks: payload_blocks,
         contiguous_blocks: payload_blocks,
         first_block: first,
+        is_presentation_slot: false,
     };
 
     let slot = dst.find_empty_slot(dst_dir, dst_dir != DirId::ROOT)?;

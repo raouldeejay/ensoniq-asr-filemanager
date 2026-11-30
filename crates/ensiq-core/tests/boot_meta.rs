@@ -114,12 +114,34 @@ fn test_boot_meta_root_slot5_bank_advisory() {
     let slot5 = meta.root_slot5.as_ref().expect("slot5");
     assert_eq!(slot5.name.as_str(), "SESSION");
     assert_eq!(slot5.file_type, FileType::Bank);
+    assert!(slot5.is_presentation_slot);
+    assert_eq!(meta.presentation.index, 5);
+    assert_eq!(
+        meta.presentation.role,
+        ensiq_core::PresentationRole::PostLoadPrompt
+    );
+    assert_eq!(meta.presentation.badge_label(), "#5 presentation");
+    assert!(!meta.presentation.ensoniq_macro_autoload);
     assert!(
         meta.advisories
             .iter()
             .any(|a| matches!(a, Advisory::RootSlot5NotMacro)),
         "bank at #5 should emit macro-autoload advisory"
     );
+    assert!(
+        meta.advisories
+            .iter()
+            .any(|a| matches!(a, Advisory::RootSlot5PresentationOccupied)),
+        "bank at #5 is still a valuable post-load presentation"
+    );
+
+    let listing = vol.read_dir(DirId::ROOT).expect("list");
+    let marked = listing
+        .entries
+        .iter()
+        .find(|e| e.index == 5)
+        .expect("slot5 in listing");
+    assert!(marked.is_presentation_slot);
 }
 
 #[test]
@@ -134,6 +156,12 @@ fn test_boot_meta_root_slot5_macro_no_advisory() {
     let vol = Volume::open(&path).expect("open");
     let meta = vol.boot_meta().expect("boot_meta");
     assert_eq!(meta.root_slot5.unwrap().file_type, FileType::Macro);
+    assert_eq!(
+        meta.presentation.role,
+        ensiq_core::PresentationRole::MacroAutoload
+    );
+    assert_eq!(meta.presentation.badge_label(), "#5 macro (boot)");
+    assert!(meta.presentation.ensoniq_macro_autoload);
     assert!(
         !meta
             .advisories
@@ -170,9 +198,16 @@ fn test_set_root_slot5_swaps_with_existing_bank() {
         listing.entries.iter().map(|e| (e.index, e)).collect();
     assert_eq!(by_index.get(&5).unwrap().name.as_str(), "SESSION");
     assert_eq!(by_index.get(&5).unwrap().file_type, FileType::Bank);
-    if listing.entries.iter().any(|e| e.index == at4) {
-        // displaced slot 5 was empty — bank moved from 0
-    }
+    assert!(by_index.get(&5).unwrap().is_presentation_slot);
+
+    // Easy switch: swap presentation bank with another root file, then clear #5.
+    vol.swap_root_entries(5, at4).expect("swap presentation out");
+    let after_swap = vol.read_dir(DirId::ROOT).expect("list2");
+    let by2: std::collections::HashMap<u8, _> =
+        after_swap.entries.iter().map(|e| (e.index, e)).collect();
+    assert_eq!(by2.get(&5).unwrap().name.as_str(), "LEAD");
+    vol.clear_root_slot5().expect("clear");
+    assert!(vol.entry_at(DirId::ROOT, 5).is_err());
 }
 
 fn write_minimal_efe(path: &Path, name: &str, file_type: u8, payload_tag: u32, blocks: usize) {
@@ -275,7 +310,13 @@ fn test_export_zulu_card_copies_layout() {
 #[test]
 fn test_boot_advisories_for_slot5_unit() {
     let bank = Advisory::from_root_slot5(Some(FileType::Bank));
-    assert_eq!(bank.len(), 1);
+    assert_eq!(bank.len(), 2);
+    assert!(bank
+        .iter()
+        .any(|a| matches!(a, Advisory::RootSlot5PresentationOccupied)));
+    assert!(bank
+        .iter()
+        .any(|a| matches!(a, Advisory::RootSlot5NotMacro)));
     let mac = Advisory::from_root_slot5(Some(FileType::Macro));
     assert!(mac.is_empty());
 }

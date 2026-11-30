@@ -179,7 +179,13 @@ impl Volume {
             let _ = self.validate_fat_trailer();
         }
 
-        Ok(parse_directory_blocks(&buf))
+        let mut listing = parse_directory_blocks(&buf);
+        if dir_id == DirId::ROOT {
+            for e in &mut listing.entries {
+                e.is_presentation_slot = e.index == super::dir::ROOT_PRESENTATION_SLOT;
+            }
+        }
+        Ok(listing)
     }
 
     /// Resolve a subdirectory under `parent` by Ensoniq name (12-char catalog name).
@@ -195,7 +201,11 @@ impl Volume {
 
     /// Directory entry at physical slot `index` (includes parent links and empty markers as errors).
     pub fn entry_at(&self, dir: DirId, index: u8) -> Result<super::dir::DirEntry, VolumeError> {
-        self.dir_entry_at(dir, index)
+        let mut entry = self.dir_entry_at(dir, index)?;
+        if dir == DirId::ROOT {
+            entry.is_presentation_slot = index == super::dir::ROOT_PRESENTATION_SLOT;
+        }
+        Ok(entry)
     }
 
     /// Patch SCSI device id (byte 29 of block 1) and 12-char label (bytes 31–42).
@@ -240,6 +250,7 @@ impl Volume {
             size_blocks: ROOT_DIR_BLOCKS,
             contiguous_blocks: ROOT_DIR_BLOCKS,
             first_block: dir_first,
+            is_presentation_slot: false,
         };
         self.write_dir_entry(parent, slot, &folder)?;
 
@@ -296,6 +307,7 @@ impl Volume {
             size_blocks: payload_blocks,
             contiguous_blocks: payload_blocks,
             first_block: first,
+            is_presentation_slot: false,
         };
         self.write_dir_entry(dir, slot, &entry)?;
         Ok(slot)
@@ -458,6 +470,7 @@ impl Volume {
             size_blocks: 0,
             contiguous_blocks: 0,
             first_block: parent.0,
+            is_presentation_slot: false,
         };
         let raw = super::dir::serialize_dir_entry(&parent_link);
         b0[..DIR_ENTRY_LEN].copy_from_slice(&raw);

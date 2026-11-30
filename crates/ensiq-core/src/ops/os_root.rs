@@ -125,6 +125,7 @@ fn copy_os_payload(vol: &mut Volume, donor: &Volume, entry: &DirEntry) -> Result
         size_blocks: blocks,
         contiguous_blocks: blocks,
         first_block: first,
+        is_presentation_slot: false,
     };
     vol.write_dir_entry(DirId::ROOT, slot, &new_entry)?;
     if slot != 0 {
