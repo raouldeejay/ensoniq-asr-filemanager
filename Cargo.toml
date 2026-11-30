@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ensiq-core"]
+members = ["crates/ensiq-core", "crates/ensiq-cli"]
 
 [workspace.package]
 version = "0.1.0"
