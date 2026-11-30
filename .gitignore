@@ -1,0 +1,11 @@
+/target/
+**/target/
+.DS_Store
+.superpowers/
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+*.img
+*.iso
+*.dmg
+testdata/private/
