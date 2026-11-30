@@ -12,13 +12,17 @@ pub use adapters::{
     OpenSource, SingleFileSource, SourceWritePolicy,
 };
 pub use fs::{
-    classify_capacity, format_asr_image, AvailableSpace, CapacityClass, CapacityPolicyError, DirEntry,
-    DirId, DirListing, EnsoniqName, FileType, Force, FormatError, FormatReport, Volume,
-    VolumeError, BLOCK_SIZE, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
+    boot_advisories_for_slot5, check_capacity, classify_capacity, format_asr_image, Advisory,
+    AvailableSpace,
+    BootMeta, CapacityClass, CapacityPolicyError, DirEntry, DirId, DirListing, EnsoniqName,
+    FileType, Force, FormatError, FormatReport, Volume, VolumeError, BLOCK_SIZE,
+    DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
 };
 pub use ops::{
-    copy_entry, remap_bank_paths, BankPathError, CopyError, CopyOpts, PathRemap, RemapReport,
-    BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC, BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
+    copy_entry, create_zulu_hd_image, export_zulu_card, install_os_on_root, patch_os_block_on_file,
+    remap_bank_paths, BankPathError, CopyError, CopyOpts, OsInstallError, PathRemap, RemapReport,
+    ZuluCreateError, ZuluCreateOptions, BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC,
+    BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
 };
 pub use image_kind::{sniff_image, ImageKind, ImageSniffError, SniffResult};
 pub use storage::{StorageError, StorageRoot};

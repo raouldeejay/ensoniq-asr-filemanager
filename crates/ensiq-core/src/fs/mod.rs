@@ -1,12 +1,17 @@
 //! Ensoniq EPS/ASR-family filesystem (raw block images).
 
+mod boot_meta;
 mod capacity;
 mod dir;
 mod file;
 mod format;
 mod volume;
 
-pub use capacity::{classify_capacity, CapacityClass, CapacityPolicyError, Force, DEFAULT_FORMAT_SIZE_BYTES};
+pub use boot_meta::{boot_advisories_for_slot5, Advisory, BootMeta};
+pub use capacity::{
+    check_capacity, classify_capacity, CapacityClass, CapacityPolicyError, Force,
+    DEFAULT_FORMAT_SIZE_BYTES,
+};
 pub use dir::{DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES};
 pub use format::{format_asr_image, AvailableSpace, FormatError, FormatReport};
 pub use volume::{Volume, VolumeError, BLOCK_SIZE};

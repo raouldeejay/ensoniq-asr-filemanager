@@ -19,7 +19,7 @@ const DEVICE_ID_BLOCK: u32 = 1;
 const ROOT_DIR_BLOCKS: u32 = 2;
 const FAT_TRAILER: &[u8; 2] = b"FB";
 pub(crate) const RESERVED_BLOCKS: u32 = 6;
-const OS_BLOCK: u32 = 2;
+pub(crate) const OS_BLOCK: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VolumeError {
@@ -356,7 +356,11 @@ impl Volume {
         }
     }
 
-    fn dir_entry_at(&self, dir_id: DirId, index: u8) -> Result<super::dir::DirEntry, VolumeError> {
+    pub(crate) fn dir_entry_at(
+        &self,
+        dir_id: DirId,
+        index: u8,
+    ) -> Result<super::dir::DirEntry, VolumeError> {
         if index as usize >= DIR_SLOT_COUNT {
             return Err(VolumeError::EmptySlot(index));
         }
@@ -411,7 +415,7 @@ impl Volume {
         self.write_dir_entry_raw(dir_id, slot, &raw)
     }
 
-    fn write_dir_entry_raw(
+    pub(crate) fn write_dir_entry_raw(
         &mut self,
         dir_id: DirId,
         slot: u8,
