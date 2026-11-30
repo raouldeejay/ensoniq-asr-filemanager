@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub const BLOCK_SIZE: u64 = 512;
 const DEVICE_ID_MARK: &[u8; 2] = b"ID";
 const DEVICE_ID_OFF: u64 = 0x26;
+const DEVICE_ID_BLOCK: u32 = 1;
 const ROOT_DIR_BLOCKS: u32 = 2;
 const FAT_TRAILER: &[u8; 2] = b"FB";
 pub(crate) const RESERVED_BLOCKS: u32 = 6;
@@ -192,6 +193,30 @@ impl Volume {
         extract_efe_impl(self, &entry, dest)
     }
 
+    /// Directory entry at physical slot `index` (includes parent links and empty markers as errors).
+    pub fn entry_at(&self, dir: DirId, index: u8) -> Result<super::dir::DirEntry, VolumeError> {
+        self.dir_entry_at(dir, index)
+    }
+
+    /// Patch SCSI device id (byte 29 of block 1) and 12-char label (bytes 31–42).
+    pub fn set_volume_identity(
+        &mut self,
+        device_id: u8,
+        label: &EnsoniqName,
+    ) -> Result<(), VolumeError> {
+        self.ensure_writable()?;
+        let mut b1 = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(DEVICE_ID_BLOCK, &mut b1)?;
+        b1[29] = device_id;
+        let name_bytes = label.as_str().as_bytes();
+        let n = name_bytes.len().min(12);
+        b1[31..31 + n].copy_from_slice(&name_bytes[..n]);
+        for b in &mut b1[31 + n..43] {
+            *b = b' ';
+        }
+        self.write_block_into(DEVICE_ID_BLOCK, &b1)
+    }
+
     /// Create a subdirectory under `parent` and return its [`DirId`].
     pub fn create_dir(&mut self, parent: DirId, name: &EnsoniqName) -> Result<DirId, VolumeError> {
         self.ensure_writable()?;
@@ -352,14 +377,14 @@ impl Volume {
             .ok_or(VolumeError::EmptySlot(index))
     }
 
-    fn ensure_writable(&self) -> Result<(), VolumeError> {
+    pub(crate) fn ensure_writable(&self) -> Result<(), VolumeError> {
         match &self.backing {
             VolumeBacking::Linear(_) => Ok(()),
             VolumeBacking::Giebler(_) => Err(VolumeError::NotWritable),
         }
     }
 
-    fn find_empty_slot(&self, dir_id: DirId, skip_slot_zero: bool) -> Result<u8, VolumeError> {
+    pub(crate) fn find_empty_slot(&self, dir_id: DirId, skip_slot_zero: bool) -> Result<u8, VolumeError> {
         let start = if skip_slot_zero { 1 } else { 0 };
         let start_block = dir_id.0;
         let bytes_needed = (ROOT_DIR_BLOCKS as u64) * BLOCK_SIZE;
@@ -376,7 +401,7 @@ impl Volume {
         Err(VolumeError::DirectoryFull)
     }
 
-    fn write_dir_entry(
+    pub(crate) fn write_dir_entry(
         &mut self,
         dir_id: DirId,
         slot: u8,
@@ -448,7 +473,7 @@ impl Volume {
         super::file::read_fat_entry(self, block)
     }
 
-    fn write_fat_entry(&mut self, block: u32, value: u32) -> Result<(), VolumeError> {
+    pub(crate) fn write_fat_entry(&mut self, block: u32, value: u32) -> Result<(), VolumeError> {
         use super::file::{FAT_ENTRIES_PER_BLOCK, FAT_START_BLOCK};
         let fat_sector = FAT_START_BLOCK + (block / FAT_ENTRIES_PER_BLOCK) as u64;
         let entry_index = block % FAT_ENTRIES_PER_BLOCK;
@@ -466,7 +491,7 @@ impl Volume {
         self.write_block_into(block_index, &block_buf)
     }
 
-    fn allocate_contiguous(&mut self, need: u32) -> Result<u32, VolumeError> {
+    pub(crate) fn allocate_contiguous(&mut self, need: u32) -> Result<u32, VolumeError> {
         let total = self.total_blocks();
         if total < RESERVED_BLOCKS + need {
             return Err(VolumeError::OutOfSpace(need));

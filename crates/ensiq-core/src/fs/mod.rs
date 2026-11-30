@@ -9,5 +9,6 @@ mod volume;
 pub use capacity::{classify_capacity, CapacityClass, CapacityPolicyError, Force, DEFAULT_FORMAT_SIZE_BYTES};
 pub use dir::{DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES};
 pub use format::{format_asr_image, AvailableSpace, FormatError, FormatReport};
-pub use volume::{Volume, VolumeError};
+pub use volume::{Volume, VolumeError, BLOCK_SIZE};
+pub(crate) use file::read_fat_entry;
 pub(crate) use volume::VolumeBacking;
