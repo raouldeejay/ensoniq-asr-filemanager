@@ -23,6 +23,7 @@
 //!
 //! Records are scanned until magic is not `IPTH` or `off + stride > len`.
 
+use crate::{DirId, FileType, Volume, VolumeError};
 use std::collections::HashMap;
 
 pub const BANK_PATH_RECORD_MAGIC: &[u8; 4] = b"IPTH";
@@ -144,4 +145,58 @@ pub fn remap_bank_paths(bank: &mut [u8], map: &PathRemap) -> Result<RemapReport,
     }
 
     Ok(report)
+}
+
+/// Build a [`PathRemap`] for copying banks from `src` to `dst`.
+///
+/// Destination device id and volume label come from `dst`'s ID block. Path slot
+/// mappings are inferred by matching directory entry names at parallel paths on
+/// both volumes (same relative folder/file names from root).
+pub fn build_cross_volume_path_remap(
+    src: &Volume,
+    dst: &Volume,
+) -> Result<PathRemap, VolumeError> {
+    let dst_id = dst.identity()?;
+    let mut map = PathRemap::new(dst_id.device_id, dst_id.volume_label);
+    map_matching_tree(src, dst, DirId::ROOT, DirId::ROOT, &[], &[], &mut map)?;
+    Ok(map)
+}
+
+fn map_matching_tree(
+    src: &Volume,
+    dst: &Volume,
+    src_dir: DirId,
+    dst_dir: DirId,
+    src_prefix: &[u8],
+    dst_prefix: &[u8],
+    map: &mut PathRemap,
+) -> Result<(), VolumeError> {
+    let src_list = src.read_dir(src_dir)?;
+    let dst_list = dst.read_dir(dst_dir)?;
+    for se in &src_list.entries {
+        let Some(de) = dst_list
+            .entries
+            .iter()
+            .find(|e| e.name.as_str() == se.name.as_str())
+        else {
+            continue;
+        };
+        let mut sp = src_prefix.to_vec();
+        sp.push(se.index);
+        let mut dp = dst_prefix.to_vec();
+        dp.push(de.index);
+        map.insert_path(sp.clone(), dp.clone());
+        if se.file_type == FileType::Directory && de.file_type == FileType::Directory {
+            map_matching_tree(
+                src,
+                dst,
+                DirId(se.first_block),
+                DirId(de.first_block),
+                &sp,
+                &dp,
+                map,
+            )?;
+        }
+    }
+    Ok(())
 }

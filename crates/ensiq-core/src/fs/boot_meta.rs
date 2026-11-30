@@ -129,10 +129,10 @@ impl Volume {
         let mut advisories = Advisory::from_presentation(&presentation);
 
         if let (Some((d_maj, d_min)), Some((r_maj, r_min))) = (disk_ver, rom_ver) {
-            if d_maj > 3 || (d_maj == 3 && d_min >= 50) {
-                if r_maj < 1 || (r_maj == 1 && r_min < 50) {
-                    advisories.push(Advisory::RomMayBeTooOldForDiskOs);
-                }
+            if (d_maj > 3 || (d_maj == 3 && d_min >= 50))
+                && (r_maj < 1 || (r_maj == 1 && r_min < 50))
+            {
+                advisories.push(Advisory::RomMayBeTooOldForDiskOs);
             }
         }
 

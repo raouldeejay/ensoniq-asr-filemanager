@@ -12,15 +12,17 @@ pub use adapters::{
     OpenSource, SingleFileSource, SourceWritePolicy,
 };
 pub use fs::{
-    boot_advisories_for_slot5, check_capacity, classify_capacity, format_asr_image, Advisory,
+    boot_advisories_for_slot5, check_capacity, classify_capacity, format_asr_image,
+    format_asr_image_with_available, Advisory,
     AvailableSpace, BootMeta, CapacityClass, CapacityPolicyError, DirEntry, DirId, DirListing,
     EnsoniqName, FileType, Force, FormatError, FormatReport, PresentationRole, PresentationSlot,
-    Volume, VolumeError, BLOCK_SIZE, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
+    Volume, VolumeError, VolumeIdentity, BLOCK_SIZE, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
     ROOT_PRESENTATION_SLOT,
 };
 pub use ops::{
     copy_entry, create_zulu_hd_image, export_zulu_card, install_os_on_root, patch_os_block_on_file,
-    remap_bank_paths, BankPathError, CopyError, CopyOpts, OsInstallError, PathRemap, RemapReport,
+    build_cross_volume_path_remap, remap_bank_paths, BankPathError, CopyError, CopyOpts,
+    OsInstallError, PathRemap, RemapReport,
     ZuluCreateError, ZuluCreateOptions, BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC,
     BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
 };

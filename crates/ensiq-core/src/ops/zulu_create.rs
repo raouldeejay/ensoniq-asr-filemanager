@@ -54,7 +54,7 @@ pub fn create_zulu_hd_image(
         }
         rep
     } else {
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)

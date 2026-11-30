@@ -1,8 +1,8 @@
 //! Bank path remapping and cross-volume copy (synthetic bank layout).
 
 use ensiq_core::{
-    copy_entry, format_asr_image, remap_bank_paths, CopyError, CopyOpts, DirId, EnsoniqName,
-    FileType, Force, PathRemap, RemapReport, Volume, BLOCK_SIZE,
+    build_cross_volume_path_remap, copy_entry, format_asr_image, remap_bank_paths, CopyError,
+    CopyOpts, DirId, EnsoniqName, FileType, Force, PathRemap, RemapReport, Volume, BLOCK_SIZE,
 };
 use std::fs::File;
 use std::io::Write;
@@ -292,4 +292,89 @@ fn test_copy_entry_rewrite_without_map_errors() {
     )
     .expect_err("needs map");
     assert!(matches!(err, CopyError::PathRemapRequired));
+}
+
+#[test]
+fn test_build_cross_volume_path_remap_rewrites_bank_ipt_record() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    let src_path = td.path().join("src_auto.img");
+    format_asr_image(&src_path, 256 * 1024, &EnsoniqName::new("SRCVOL"), Force::NO).expect("fmt src");
+    let mut src = Volume::open_rw(&src_path).expect("open src");
+    src.set_volume_identity(4, &EnsoniqName::new("SRCVOL"))
+        .expect("id");
+
+    let lib = src.create_dir(DirId::ROOT, &EnsoniqName::new("LIB")).expect("libdir");
+    let lib_root_slot = src
+        .read_dir(DirId::ROOT)
+        .expect("root")
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "LIB")
+        .expect("LIB")
+        .index;
+    let tone_efe = td.path().join("TONE2.efe");
+    write_bank_efe(&tone_efe, "TONE2", &vec![0u8; BLOCK_SIZE as usize]);
+    let tone_slot = src
+        .put_efe(lib, &EnsoniqName::new("TONE2"), &tone_efe)
+        .expect("put tone");
+
+    let bank_payload = build_bank_payload(4, "SRCVOL", &[&[lib_root_slot, tone_slot]]);
+    let bank_efe = td.path().join("AUTO.efe");
+    write_bank_efe(&bank_efe, "AUTO", &bank_payload);
+    let bank_slot = src
+        .put_efe(DirId::ROOT, &EnsoniqName::new("AUTO"), &bank_efe)
+        .expect("put bank");
+
+    let dst_path = td.path().join("dst_auto.img");
+    format_asr_image(&dst_path, 256 * 1024, &EnsoniqName::new("DSTVOL"), Force::NO).expect("fmt dst");
+    let mut dst = Volume::open_rw(&dst_path).expect("open dst");
+    dst.set_volume_identity(6, &EnsoniqName::new("DSTVOL"))
+        .expect("id");
+    let dst_lib = dst
+        .create_dir(DirId::ROOT, &EnsoniqName::new("LIB"))
+        .expect("dst lib");
+    let dst_lib_root_slot = dst
+        .read_dir(DirId::ROOT)
+        .expect("dst root")
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "LIB")
+        .expect("dst LIB")
+        .index;
+
+    copy_entry(
+        &src,
+        lib,
+        tone_slot,
+        &mut dst,
+        dst_lib,
+        &EnsoniqName::new("TONE2"),
+        CopyOpts::default(),
+    )
+    .expect("copy tone");
+    let dst_tone_slot = dst.read_dir(dst_lib).expect("dst lib").entries[0].index;
+
+    let map = build_cross_volume_path_remap(&src, &dst).expect("build map");
+    let new_slot = copy_entry(
+        &src,
+        DirId::ROOT,
+        bank_slot,
+        &mut dst,
+        DirId::ROOT,
+        &EnsoniqName::new("AUTO"),
+        CopyOpts {
+            rewrite_banks: true,
+            path_remap: Some(map),
+        },
+    )
+    .expect("copy bank");
+
+    let out = td.path().join("auto_out.efe");
+    dst.extract_efe(DirId::ROOT, new_slot, &out).expect("extract");
+    let payload = &std::fs::read(&out).expect("read")[BLOCK_SIZE as usize..];
+    let (dev, vol, path) = read_path_record(payload, 0);
+    assert_eq!(dev, 6);
+    assert_eq!(vol, "DSTVOL");
+    assert_eq!(path, vec![dst_lib_root_slot, dst_tone_slot]);
 }

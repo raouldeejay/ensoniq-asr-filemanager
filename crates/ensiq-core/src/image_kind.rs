@@ -126,15 +126,11 @@ fn is_giebler_disk(buf: &[u8]) -> bool {
 }
 
 fn is_raw_ensoniq(buf: &[u8]) -> bool {
-    if buf.len() >= 0x228 {
-        if &buf[0x226..0x228] == b"ID" {
-            return true;
-        }
+    if buf.len() >= 0x228 && &buf[0x226..0x228] == b"ID" {
+        return true;
     }
-    if buf.len() >= 0x41E {
-        if &buf[0x41C..0x41E] == b"OS" {
-            return true;
-        }
+    if buf.len() >= 0x41E && &buf[0x41C..0x41E] == b"OS" {
+        return true;
     }
     false
 }

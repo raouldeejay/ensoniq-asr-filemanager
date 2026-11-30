@@ -52,6 +52,18 @@ pub fn format_asr_image(
     label: &EnsoniqName,
     force: Force,
 ) -> Result<FormatReport, FormatError> {
+    format_asr_image_with_available(path, size_bytes, label, force, None)
+}
+
+/// Like [`format_asr_image`], but `host_available` overrides free-space on the host
+/// (`None` = `statvfs` on the output file's parent directory).
+pub fn format_asr_image_with_available(
+    path: &Path,
+    size_bytes: u64,
+    label: &EnsoniqName,
+    force: Force,
+    host_available: Option<u64>,
+) -> Result<FormatReport, FormatError> {
     if size_bytes % BLOCK_SIZE != 0 {
         return Err(FormatError::UnalignedSize);
     }
@@ -62,19 +74,26 @@ pub fn format_asr_image(
 
     let capacity_class = check_capacity(size_bytes, force).map_err(|_| FormatError::CapacityRefused)?;
 
-    if let Some(parent) = path.parent() {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let available = host_available_bytes(parent)?;
-        if available < size_bytes {
-            return Err(FormatError::InsufficientHostSpace {
-                available,
-                needed: size_bytes,
-            });
+    let available = match host_available {
+        Some(n) => n,
+        None => {
+            if let Some(parent) = path.parent() {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                host_available_bytes(parent)?
+            } else {
+                u64::MAX
+            }
         }
+    };
+    if available < size_bytes {
+        return Err(FormatError::InsufficientHostSpace {
+            available,
+            needed: size_bytes,
+        });
     }
 
     write_formatted_image(path, size_bytes, total_blocks, label)?;
@@ -144,7 +163,7 @@ fn write_formatted_image(
 
 pub(crate) fn fat_sector_count(total_blocks: u32) -> u32 {
     let entries = total_blocks.max(1);
-    (entries + FAT_ENTRIES_PER_BLOCK - 1) / FAT_ENTRIES_PER_BLOCK
+    entries.div_ceil(FAT_ENTRIES_PER_BLOCK)
 }
 
 pub(crate) fn put_fat_in_buffer(fat: &mut [u8], block: u32, value: u32) {

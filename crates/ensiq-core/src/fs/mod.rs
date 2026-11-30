@@ -17,7 +17,9 @@ pub use capacity::{
 pub use dir::{
     DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES, ROOT_PRESENTATION_SLOT,
 };
-pub use format::{format_asr_image, AvailableSpace, FormatError, FormatReport};
-pub use volume::{Volume, VolumeError, BLOCK_SIZE};
+pub use format::{
+    format_asr_image, format_asr_image_with_available, AvailableSpace, FormatError, FormatReport,
+};
+pub use volume::{Volume, VolumeError, VolumeIdentity, BLOCK_SIZE};
 pub(crate) use file::read_fat_entry;
 pub(crate) use volume::VolumeBacking;

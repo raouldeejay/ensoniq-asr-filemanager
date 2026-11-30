@@ -134,7 +134,9 @@ fn copy_os_payload(vol: &mut Volume, donor: &Volume, entry: &DirEntry) -> Result
     Ok(())
 }
 
-fn parse_os_versions_from_source_name(path: &Path) -> (Option<(u8, u8)>, Option<(u8, u8)>) {
+type OsVersionPair = (Option<(u8, u8)>, Option<(u8, u8)>);
+
+fn parse_os_versions_from_source_name(path: &Path) -> OsVersionPair {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())

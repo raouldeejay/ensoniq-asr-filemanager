@@ -1,7 +1,8 @@
 //! Tauri command surface — mirrors `ensiq` CLI JSON shapes.
 
 use ensiq_core::{
-    copy_entry, create_zulu_hd_image, export_zulu_card, format_asr_image, install_os_on_root,
+    build_cross_volume_path_remap, copy_entry, create_zulu_hd_image, export_zulu_card,
+    format_asr_image, install_os_on_root,
     open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
     Force, MediaKind, OpenSource, PresentationRole, SourceWritePolicy, Volume, ZuluCard,
     ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
@@ -170,9 +171,14 @@ pub fn vol_cp(
     } else {
         resolve_dir(&dst_vol, dst_dir.as_deref())?
     };
+    let path_remap = if rewrite_banks {
+        Some(cmd!(build_cross_volume_path_remap(&src_vol, &dst_vol))?)
+    } else {
+        None
+    };
     let opts = CopyOpts {
         rewrite_banks,
-        path_remap: None,
+        path_remap,
     };
     let new_index = copy_entry(
         &src_vol,

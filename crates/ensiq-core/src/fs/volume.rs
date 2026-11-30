@@ -61,6 +61,12 @@ pub(crate) enum VolumeBacking {
     Giebler(RefCell<GieblerDiskStore>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeIdentity {
+    pub device_id: u8,
+    pub volume_label: [u8; 12],
+}
+
 /// An open raw Ensoniq (EPS/ASR-family) volume backed by a host file.
 #[derive(Debug)]
 pub struct Volume {
@@ -206,6 +212,18 @@ impl Volume {
             entry.is_presentation_slot = index == super::dir::ROOT_PRESENTATION_SLOT;
         }
         Ok(entry)
+    }
+
+    /// SCSI device id (byte 29) and 12-character volume label (bytes 31–42 of block 1).
+    pub fn identity(&self) -> Result<VolumeIdentity, VolumeError> {
+        let mut b1 = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(DEVICE_ID_BLOCK, &mut b1)?;
+        let mut volume_label = [b' '; 12];
+        volume_label.copy_from_slice(&b1[31..43]);
+        Ok(VolumeIdentity {
+            device_id: b1[29],
+            volume_label,
+        })
     }
 
     /// Patch SCSI device id (byte 29 of block 1) and 12-char label (bytes 31–42).
@@ -361,11 +379,8 @@ impl Volume {
     fn validate_fat_trailer(&self) -> Result<(), VolumeError> {
         let mut block = [0u8; BLOCK_SIZE as usize];
         self.read_block_into(5, &mut block)?;
-        if block[510..512] == *FAT_TRAILER {
-            Ok(())
-        } else {
-            Ok(())
-        }
+        let _has_trailer = block[510..512] == *FAT_TRAILER;
+        Ok(())
     }
 
     pub(crate) fn dir_entry_at(

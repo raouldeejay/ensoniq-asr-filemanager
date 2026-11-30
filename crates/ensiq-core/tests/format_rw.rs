@@ -1,18 +1,15 @@
 //! Format new ASR images, capacity policy, create directory, put EFE.
 
 use ensiq_core::{
-    classify_capacity, format_asr_image, AvailableSpace, CapacityClass, DirId, EnsoniqName,
-    Force, FormatError, Volume, VolumeError, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
+    classify_capacity, format_asr_image, format_asr_image_with_available,
+    CapacityClass, DirId, EnsoniqName, Force, FormatError, Volume, VolumeError,
+    DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
 };
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
 const BLOCK: usize = 512;
-
-fn host_available(dir: &Path) -> u64 {
-    AvailableSpace::at(dir).expect("stat available space")
-}
 
 fn write_minimal_efe(path: &Path, name: &str, file_type: u8, payload_tag: u32, blocks: usize) {
     let mut out = File::create(path).expect("create efe");
@@ -123,11 +120,16 @@ fn test_put_efe_fails_when_directory_full() {
 #[test]
 fn test_format_refuses_insufficient_host_space() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("too-big.asr.img");
-    let avail = host_available(dir.path());
-    let want = avail.saturating_add(4 * 1024 * 1024);
-    let err = format_asr_image(&path, want, &EnsoniqName::new("NOSPACE"), Force::NO)
-        .expect_err("should refuse when host cannot hold image");
+    let path = dir.path().join("small.asr.img");
+    const SIZE: u64 = 256 * 1024;
+    let err = format_asr_image_with_available(
+        &path,
+        SIZE,
+        &EnsoniqName::new("NOSPACE"),
+        Force::NO,
+        Some(SIZE - 1),
+    )
+    .expect_err("should refuse when host cannot hold image");
     assert!(matches!(err, FormatError::InsufficientHostSpace { .. }));
 }
 
