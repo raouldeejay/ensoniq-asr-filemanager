@@ -36,6 +36,8 @@ pub enum VolumeError {
     EmptySlot(u8),
     #[error("cannot extract file type {:?} to EFE", _0)]
     NotExtractable(super::dir::FileType),
+    #[error("FAT chain cycle at data block {0}")]
+    FatChainCycle(u32),
 }
 
 /// An open raw Ensoniq (EPS/ASR-family) volume backed by a host file.

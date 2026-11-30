@@ -2,6 +2,7 @@
 
 use super::dir::{DirEntry, EnsoniqName, FileType};
 use super::volume::{Volume, VolumeError, BLOCK_SIZE};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -67,20 +68,38 @@ pub(crate) fn extract_efe(volume: &Volume, entry: &DirEntry, dest: &Path) -> Res
 
     let start = entry.first_block;
     let cont = contiguous_count(entry);
+    let payload_blocks = entry.size_blocks;
     let mut file = volume.try_clone_file()?;
     let mut block_buf = [0u8; BLOCK_SIZE as usize];
+    let mut blocks_written = 0u32;
 
     for i in 0..cont {
+        if blocks_written >= payload_blocks {
+            break;
+        }
         volume.read_block_into(&mut file, start + i, &mut block_buf)?;
         out.write_all(&block_buf)?;
+        blocks_written += 1;
+    }
+
+    if blocks_written >= payload_blocks {
+        return Ok(());
     }
 
     if cont > 0 {
         let last_contiguous = start + cont - 1;
         let mut fat_val = read_fat_entry(volume, last_contiguous)?;
-        while fat_val != 1 {
+        let mut visited = HashSet::new();
+        while fat_val != 1 && blocks_written < payload_blocks {
+            if !visited.insert(fat_val) {
+                return Err(VolumeError::FatChainCycle(fat_val));
+            }
             volume.read_block_into(&mut file, fat_val, &mut block_buf)?;
             out.write_all(&block_buf)?;
+            blocks_written += 1;
+            if blocks_written >= payload_blocks {
+                break;
+            }
             fat_val = read_fat_entry(volume, fat_val)?;
         }
     }

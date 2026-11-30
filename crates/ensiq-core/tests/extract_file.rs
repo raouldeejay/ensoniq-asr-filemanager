@@ -1,6 +1,6 @@
 //! Extract EFE to host and open subdirectories on synthetic volumes.
 
-use ensiq_core::{DirId, EnsoniqName, FileType, Volume};
+use ensiq_core::{DirId, EnsoniqName, FileType, Volume, VolumeError};
 use std::fs;
 use std::path::Path;
 
@@ -140,7 +140,7 @@ fn test_extract_efe_follows_fat_after_contiguous_prefix() {
     let out = dir.path().join("CHAIN.efe");
     let mut img = minimal_raw_asr_volume_image(40);
 
-  // 4 blocks total: 2 contiguous @30, then FAT 30->31->32->33->EOF
+    // 4 blocks total: 2 contiguous @30, then FAT 30->31->32->33->EOF
     let chain = pack_dir_entry(0x03, "CHAIN", 4, 2, 30);
     plant_dir_slot(&mut img, 3, 0, &chain);
     put_fat_entry(&mut img, 30, 31);
@@ -163,4 +163,52 @@ fn test_extract_efe_follows_fat_after_contiguous_prefix() {
     assert_eq!(&payload[BLOCK..BLOCK + 4], &(0xA000u32 + 31).to_be_bytes());
     assert_eq!(&payload[2 * BLOCK..2 * BLOCK + 4], &(0xA000u32 + 32).to_be_bytes());
     assert_eq!(&payload[3 * BLOCK..3 * BLOCK + 4], &(0xA000u32 + 33).to_be_bytes());
+}
+
+#[test]
+fn test_extract_efe_stops_at_size_blocks_despite_longer_fat_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("extract-cap.img");
+    let out = dir.path().join("SHORT.efe");
+    let mut img = minimal_raw_asr_volume_image(40);
+
+    let entry = pack_dir_entry(0x03, "SHORT", 2, 1, 30);
+    plant_dir_slot(&mut img, 3, 0, &entry);
+    put_fat_entry(&mut img, 30, 31);
+    put_fat_entry(&mut img, 31, 32);
+    put_fat_entry(&mut img, 32, 1);
+    for blk in 30..33 {
+        plant_block_payload(&mut img, blk, blk);
+    }
+
+    write_volume(&path, &img).expect("write");
+
+    let vol = Volume::open(&path).expect("open");
+    vol.extract_efe(DirId::ROOT, 0, &out).expect("extract");
+
+    let data = fs::read(&out).expect("read efe");
+    assert_eq!(data.len(), BLOCK + 2 * BLOCK, "payload capped at size_blocks");
+}
+
+#[test]
+fn test_extract_efe_rejects_fat_chain_cycle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("extract-cycle.img");
+    let out = dir.path().join("LOOP.efe");
+    let mut img = minimal_raw_asr_volume_image(40);
+
+    let entry = pack_dir_entry(0x03, "LOOP", 8, 1, 30);
+    plant_dir_slot(&mut img, 3, 0, &entry);
+    put_fat_entry(&mut img, 30, 31);
+    put_fat_entry(&mut img, 31, 30);
+    plant_block_payload(&mut img, 30, 30);
+    plant_block_payload(&mut img, 31, 31);
+
+    write_volume(&path, &img).expect("write");
+
+    let vol = Volume::open(&path).expect("open");
+    let err = vol
+        .extract_efe(DirId::ROOT, 0, &out)
+        .expect_err("cycle");
+    assert!(matches!(err, VolumeError::FatChainCycle(31)));
 }
