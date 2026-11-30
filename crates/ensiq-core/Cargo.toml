@@ -1,0 +1,13 @@
+[package]
+name = "ensiq-core"
+description = "Ensoniq ASR disk manager core — ZuluSCSI and Ensoniq filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
