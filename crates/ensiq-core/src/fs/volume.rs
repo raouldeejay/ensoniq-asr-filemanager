@@ -237,28 +237,29 @@ impl Volume {
             return Err(VolumeError::DuplicateName(name.clone()));
         }
 
-        let data = std::fs::read(src).map_err(VolumeError::Io)?;
-        if data.len() < BLOCK_SIZE as usize {
+        let file_len = std::fs::metadata(src)
+            .map_err(VolumeError::Io)?
+            .len();
+        if file_len < BLOCK_SIZE {
             return Err(VolumeError::BadEfeSource);
         }
-        let (file_type, _hdr_size, _hdr_contig) = parse_efe_header(&data[..BLOCK_SIZE as usize])?;
-        let payload_blocks = ((data.len() - BLOCK_SIZE as usize) + BLOCK_SIZE as usize - 1)
-            / BLOCK_SIZE as usize;
-        if payload_blocks == 0 {
+        let mut src_file = File::open(src).map_err(VolumeError::Io)?;
+
+        let mut header = [0u8; BLOCK_SIZE as usize];
+        src_file.read_exact(&mut header)?;
+        let (file_type, _hdr_size, _hdr_contig) = parse_efe_header(&header)?;
+
+        let payload_bytes = file_len - BLOCK_SIZE;
+        let payload_blocks = payload_bytes.div_ceil(BLOCK_SIZE) as u32;
+        if payload_blocks == 0 || file_len != BLOCK_SIZE + payload_blocks as u64 * BLOCK_SIZE {
             return Err(VolumeError::BadEfeSource);
         }
-        let payload_blocks = payload_blocks as u32;
 
         let first = self.allocate_contiguous(payload_blocks)?;
+        let mut block = [0u8; BLOCK_SIZE as usize];
         for i in 0..payload_blocks {
-            let off = BLOCK_SIZE as usize + i as usize * BLOCK_SIZE as usize;
-            let end = off + BLOCK_SIZE as usize;
-            let chunk = if end <= data.len() {
-                &data[off..end]
-            } else {
-                return Err(VolumeError::BadEfeSource);
-            };
-            self.write_block_into(first + i, chunk)?;
+            src_file.read_exact(&mut block)?;
+            self.write_block_into(first + i, &block)?;
             self.write_fat_entry(first + i, 1)?;
         }
 
