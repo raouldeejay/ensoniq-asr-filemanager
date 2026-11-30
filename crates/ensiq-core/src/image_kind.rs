@@ -72,13 +72,17 @@ fn classify_image(path: &Path, buf: &[u8]) -> ImageKind {
     unknown_or_by_extension(path)
 }
 
+const TRANSLATOR_LINE: &[u8] = b"mFormatted with Translator";
+const TRANSLATOR_MARK: &[u8] = b"Formatted with Translator";
+
 fn is_translator_virtual(buf: &[u8]) -> bool {
-    let ascii = match std::str::from_utf8(buf) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    ascii.starts_with("mFormatted with Translator")
-        || ascii.contains("Formatted with Translator")
+    if buf.starts_with(TRANSLATOR_LINE) {
+        return true;
+    }
+    let scan_end = buf.len().min(512);
+    let head = &buf[..scan_end];
+    head.windows(TRANSLATOR_MARK.len())
+        .any(|w| w == TRANSLATOR_MARK)
 }
 
 fn is_giebler_single_file(buf: &[u8]) -> bool {

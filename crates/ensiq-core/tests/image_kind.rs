@@ -48,6 +48,17 @@ fn test_sniff_asr353os_efa_is_giebler_efe() {
 }
 
 #[test]
+fn test_sniff_translator_binary_after_header_still_virtual() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut data = b"mFormatted with Translator".to_vec();
+    data.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80, 0xD0, 0xD1]);
+    let path = dir.path().join("translator-binary-tail.img");
+    fs::write(&path, &data).expect("write");
+    let result = sniff_image(&path).expect("sniff");
+    assert_eq!(result.kind, ImageKind::TranslatorVirtual);
+}
+
+#[test]
 fn test_sniff_translator_floppy_img_not_raw() {
     let dir = tempfile::tempdir().expect("tempdir");
     let header = b"mFormatted with Translator";
