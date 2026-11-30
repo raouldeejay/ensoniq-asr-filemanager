@@ -13,6 +13,9 @@ pub enum ImageKind {
     TranslatorVirtual,
     GieblerEfe,
     GieblerEde,
+    Gkh,
+    Hfe,
+    Dmg,
     Iso9660OrCd,
     Unknown,
 }
@@ -50,6 +53,18 @@ fn classify_image(path: &Path, buf: &[u8]) -> ImageKind {
 
     if is_translator_virtual(buf) {
         return ImageKind::TranslatorVirtual;
+    }
+
+    if is_gkh(buf) {
+        return ImageKind::Gkh;
+    }
+
+    if is_hfe(buf) {
+        return ImageKind::Hfe;
+    }
+
+    if is_dmg(path, buf) {
+        return ImageKind::Dmg;
     }
 
     if buf.windows(5).any(|w| w == b"CD001") {
@@ -124,6 +139,31 @@ fn is_raw_ensoniq(buf: &[u8]) -> bool {
     false
 }
 
+fn is_gkh(buf: &[u8]) -> bool {
+    buf.len() >= 5 && &buf[0..4] == b"TDDF" && buf[4] == b'I'
+}
+
+fn is_hfe(buf: &[u8]) -> bool {
+    buf.starts_with(b"HXCPICFE")
+        || buf.starts_with(b"HXCHFEV3")
+        || buf.starts_with(b"HXCFEC")
+}
+
+fn is_dmg(path: &Path, buf: &[u8]) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("dmg"))
+        .unwrap_or(false);
+    if !ext {
+        return false;
+    }
+    buf.starts_with(b"<?xml")
+        || buf.starts_with(b"bplist")
+        || (buf.len() >= 4 && buf[0] == 0x78 && buf[1] == 0x01)
+        || buf.windows(4).any(|w| w == b"koly")
+}
+
 fn unknown_or_by_extension(path: &Path) -> ImageKind {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return ImageKind::Unknown;
@@ -137,6 +177,12 @@ fn unknown_or_by_extension(path: &Path) -> ImageKind {
         || ext.eq_ignore_ascii_case("ins")
     {
         ImageKind::GieblerEfe
+    } else if ext.eq_ignore_ascii_case("gkh") {
+        ImageKind::Gkh
+    } else if ext.eq_ignore_ascii_case("hfe") {
+        ImageKind::Hfe
+    } else if ext.eq_ignore_ascii_case("dmg") {
+        ImageKind::Dmg
     } else {
         ImageKind::Unknown
     }

@@ -4,7 +4,7 @@ use super::dir::{DirEntry, EnsoniqName, FileType};
 use super::volume::{Volume, VolumeError, BLOCK_SIZE};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::Path;
 
 pub(crate) const FAT_START_BLOCK: u64 = 5;
@@ -39,10 +39,11 @@ pub(crate) fn read_fat_entry(volume: &Volume, block: u32) -> Result<u32, VolumeE
     if offset + 3 > volume.image_len() {
         return Err(VolumeError::Truncated(block));
     }
-    let mut file = volume.try_clone_file()?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut raw = [0u8; 3];
-    file.read_exact(&mut raw)?;
+    let block_index = (offset / BLOCK_SIZE) as u32;
+    let in_block = (offset % BLOCK_SIZE) as usize;
+    let mut block_buf = [0u8; BLOCK_SIZE as usize];
+    volume.read_block_into(block_index, &mut block_buf)?;
+    let raw = &block_buf[in_block..in_block + 3];
     Ok(((raw[0] as u32) << 16) | ((raw[1] as u32) << 8) | (raw[2] as u32))
 }
 
@@ -69,7 +70,6 @@ pub(crate) fn extract_efe(volume: &Volume, entry: &DirEntry, dest: &Path) -> Res
     let start = entry.first_block;
     let cont = contiguous_count(entry);
     let payload_blocks = entry.size_blocks;
-    let mut file = volume.try_clone_file()?;
     let mut block_buf = [0u8; BLOCK_SIZE as usize];
     let mut blocks_written = 0u32;
 
@@ -77,7 +77,7 @@ pub(crate) fn extract_efe(volume: &Volume, entry: &DirEntry, dest: &Path) -> Res
         if blocks_written >= payload_blocks {
             break;
         }
-        volume.read_block_into(&mut file, start + i, &mut block_buf)?;
+        volume.read_block_into(start + i, &mut block_buf)?;
         out.write_all(&block_buf)?;
         blocks_written += 1;
     }
@@ -94,7 +94,7 @@ pub(crate) fn extract_efe(volume: &Volume, entry: &DirEntry, dest: &Path) -> Res
             if !visited.insert(fat_val) {
                 return Err(VolumeError::FatChainCycle(fat_val));
             }
-            volume.read_block_into(&mut file, fat_val, &mut block_buf)?;
+            volume.read_block_into(fat_val, &mut block_buf)?;
             out.write_all(&block_buf)?;
             blocks_written += 1;
             if blocks_written >= payload_blocks {

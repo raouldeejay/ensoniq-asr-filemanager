@@ -1,10 +1,15 @@
 //! Core library for Ensoniq ASR disk management (ZuluSCSI + Ensoniq FS).
 
+mod adapters;
 mod fs;
 mod image_kind;
 mod storage;
 mod zulu;
 
+pub use adapters::{
+    open_ensoniq_source, AdapterError, DmgAttachHelper, GieblerDiskStore, HfeDecodeHook, IsoSource,
+    OpenSource, SingleFileSource, SourceWritePolicy,
+};
 pub use fs::{
     DirEntry, DirId, DirListing, EnsoniqName, FileType, Volume, VolumeError, DIR_MAX_ENTRIES,
 };

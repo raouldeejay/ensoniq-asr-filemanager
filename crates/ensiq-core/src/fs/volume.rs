@@ -5,7 +5,9 @@ use super::dir::{
     DIR_SLOT_COUNT,
 };
 use super::file::{extract_efe as extract_efe_impl, open_dir_by_name};
+use crate::GieblerDiskStore;
 use crate::image_kind::{sniff_image, ImageKind};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -40,11 +42,19 @@ pub enum VolumeError {
     FatChainCycle(u32),
 }
 
+#[derive(Debug)]
+pub(crate) enum VolumeBacking {
+    Linear(File),
+    Giebler(RefCell<GieblerDiskStore>),
+}
+
 /// An open raw Ensoniq (EPS/ASR-family) volume backed by a host file.
 #[derive(Debug)]
 pub struct Volume {
     path: PathBuf,
-    file: File,
+    backing: VolumeBacking,
+    /// Host-file offset where logical block 0 begins (GKH and similar wrappers).
+    byte_offset: u64,
     /// Total size in bytes (for bounds checks; not loaded as content).
     len: u64,
 }
@@ -63,7 +73,52 @@ impl Volume {
 
         Ok(Volume {
             path: path.to_path_buf(),
-            file,
+            backing: VolumeBacking::Linear(file),
+            byte_offset: 0,
+            len,
+        })
+    }
+
+    pub(crate) fn open_at_byte_offset(path: &Path, base: u64) -> Result<Self, VolumeError> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let logical_len = len.saturating_sub(base);
+        validate_device_id_at(&mut file, len, base)?;
+
+        Ok(Volume {
+            path: path.to_path_buf(),
+            backing: VolumeBacking::Linear(file),
+            byte_offset: base,
+            len: logical_len,
+        })
+    }
+
+    pub(crate) fn open_with_backing(
+        path: PathBuf,
+        len: u64,
+        backing: VolumeBacking,
+    ) -> Result<Self, VolumeError> {
+        match &backing {
+            VolumeBacking::Linear(file) => {
+                let mut probe = file.try_clone()?;
+                validate_device_id(&mut probe, len)?;
+            }
+            VolumeBacking::Giebler(store) => {
+                let mut probe = [0u8; BLOCK_SIZE as usize];
+                store
+                    .borrow_mut()
+                    .read_logical_block(1, &mut probe)
+                    .map_err(VolumeError::Io)?;
+                if &probe[0x26..0x28] != DEVICE_ID_MARK {
+                    return Err(VolumeError::NotRawEnsoniq);
+                }
+            }
+        }
+
+        Ok(Volume {
+            path,
+            backing,
+            byte_offset: 0,
             len,
         })
     }
@@ -81,15 +136,15 @@ impl Volume {
             return Err(VolumeError::Truncated(start_block));
         }
 
-        // Re-borrow via try_clone so &self can Seek+Read without interior mutability API.
-        let mut file = self.file.try_clone()?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; bytes_needed as usize];
-        file.read_exact(&mut buf)?;
+        let block = start_block;
+        for (i, chunk) in buf.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+            self.read_block_into(block + i as u32, chunk)?;
+        }
 
         // Optional FAT sanity for root only: first FAT block should end in "FB".
         if dir_id == DirId::ROOT {
-            let _ = validate_fat_trailer(&mut file, self.len);
+            let _ = self.validate_fat_trailer();
         }
 
         Ok(parse_directory_blocks(&buf))
@@ -110,23 +165,33 @@ impl Volume {
         self.len
     }
 
-    pub(crate) fn try_clone_file(&self) -> Result<File, VolumeError> {
-        Ok(self.file.try_clone()?)
-    }
-
-    pub(crate) fn read_block_into(
-        &self,
-        file: &mut File,
-        block: u32,
-        dest: &mut [u8],
-    ) -> Result<(), VolumeError> {
+    pub(crate) fn read_block_into(&self, block: u32, dest: &mut [u8]) -> Result<(), VolumeError> {
         let offset = block as u64 * BLOCK_SIZE;
         if offset.saturating_add(BLOCK_SIZE) > self.len {
             return Err(VolumeError::Truncated(block));
         }
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(dest)?;
+        match &self.backing {
+            VolumeBacking::Linear(file) => {
+                let mut file = file.try_clone()?;
+                file.seek(SeekFrom::Start(self.byte_offset + offset))?;
+                file.read_exact(dest)?;
+            }
+            VolumeBacking::Giebler(store) => store
+                .borrow_mut()
+                .read_logical_block(block, dest)
+                .map_err(VolumeError::Io)?,
+        }
         Ok(())
+    }
+
+    fn validate_fat_trailer(&self) -> Result<(), VolumeError> {
+        let mut block = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(5, &mut block)?;
+        if block[510..512] == *FAT_TRAILER {
+            Ok(())
+        } else {
+            Ok(())
+        }
     }
 
     fn dir_entry_at(&self, dir_id: DirId, index: u8) -> Result<super::dir::DirEntry, VolumeError> {
@@ -140,10 +205,10 @@ impl Volume {
             return Err(VolumeError::Truncated(start_block));
         }
 
-        let mut file = self.file.try_clone()?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; bytes_needed as usize];
-        file.read_exact(&mut buf)?;
+        for (i, chunk) in buf.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+            self.read_block_into(start_block + i as u32, chunk)?;
+        }
 
         let off = index as usize * DIR_ENTRY_LEN;
         parse_dir_entry(&buf[off..off + DIR_ENTRY_LEN], index)
@@ -152,7 +217,11 @@ impl Volume {
 }
 
 fn validate_device_id(file: &mut File, len: u64) -> Result<(), VolumeError> {
-    let id_pos = BLOCK_SIZE + DEVICE_ID_OFF;
+    validate_device_id_at(file, len, 0)
+}
+
+fn validate_device_id_at(file: &mut File, len: u64, base: u64) -> Result<(), VolumeError> {
+    let id_pos = base + BLOCK_SIZE + DEVICE_ID_OFF;
     if len < id_pos + 2 {
         return Err(VolumeError::NotRawEnsoniq);
     }
@@ -161,23 +230,6 @@ fn validate_device_id(file: &mut File, len: u64) -> Result<(), VolumeError> {
     file.read_exact(&mut mark)?;
     if &mark != DEVICE_ID_MARK {
         return Err(VolumeError::NotRawEnsoniq);
-    }
-    Ok(())
-}
-
-fn validate_fat_trailer(file: &mut File, len: u64) -> Result<(), VolumeError> {
-    // FAT starts at block 5 on EPS/ASR floppies and SCSI images alike.
-    let fat_block = 5u64;
-    let trailer_pos = fat_block * BLOCK_SIZE + 510;
-    if len < trailer_pos + 2 {
-        return Err(VolumeError::Truncated(fat_block as u32));
-    }
-    file.seek(SeekFrom::Start(trailer_pos))?;
-    let mut mark = [0u8; 2];
-    file.read_exact(&mut mark)?;
-    if &mark != FAT_TRAILER {
-        // Soft check for now: listing still works; Task 5 format will write FB.
-        return Ok(());
     }
     Ok(())
 }
