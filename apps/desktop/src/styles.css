@@ -1,0 +1,159 @@
+:root {
+  font-family: system-ui, -apple-system, sans-serif;
+  color: #1a1a1a;
+  background: #f4f4f5;
+}
+
+body {
+  margin: 0;
+  padding: 0.75rem 1rem 2.5rem;
+}
+
+.app-header h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.tagline {
+  margin: 0.15rem 0 0.75rem;
+  color: #555;
+  font-size: 0.9rem;
+}
+
+.panes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+  min-height: 420px;
+}
+
+.pane {
+  background: #fff;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pane-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  padding: 0.5rem;
+  background: #ececef;
+  border-bottom: 1px solid #ccc;
+}
+
+.pane-path {
+  font-size: 0.75rem;
+  padding: 0.35rem 0.5rem;
+  word-break: break-all;
+  background: #fafafa;
+  border-bottom: 1px solid #eee;
+}
+
+.breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.35rem 0.5rem;
+  border: none;
+  border-bottom: 1px solid #eee;
+  background: #fafafa;
+  cursor: default;
+}
+
+.breadcrumbs button {
+  font-size: 0.75rem;
+  padding: 0.1rem 0.35rem;
+  border: 1px solid #bbb;
+  border-radius: 3px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.pane-meta {
+  font-size: 0.8rem;
+  padding: 0.35rem 0.5rem;
+  color: #333;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.2rem 0.4rem;
+  border-bottom: 1px solid #eee;
+}
+
+tbody tr {
+  cursor: pointer;
+}
+
+tbody tr:hover {
+  background: #f0f4ff;
+}
+
+tbody tr.selected {
+  background: #dbeafe;
+}
+
+tbody tr.slot5 {
+  font-weight: 600;
+}
+
+.actions {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+  font-size: 0.85rem;
+}
+
+.actions .sep {
+  color: #aaa;
+}
+
+.checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.capacity-hint {
+  font-size: 0.8rem;
+  max-width: 280px;
+}
+
+.capacity-hint.warn {
+  color: #b45309;
+}
+
+.capacity-hint.danger {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+#status-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 0.4rem 1rem;
+  font-size: 0.8rem;
+  background: #e8e8ea;
+  border-top: 1px solid #ccc;
+}
+
+#status-bar.error {
+  background: #fee2e2;
+  color: #7f1d1d;
+}

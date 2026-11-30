@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ensiq</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <h1>Ensiq</h1>
+      <p class="tagline">Dual-pane Ensoniq ASR / ZuluSCSI workspace</p>
+    </header>
+
+    <div class="panes">
+      <section class="pane" id="pane-left">
+        <div class="pane-toolbar">
+          <strong>Source</strong>
+          <button type="button" id="open-file-left">Open image…</button>
+          <button type="button" id="open-card-left">Open Zulu card…</button>
+          <select id="zulu-pick-left" hidden aria-label="Zulu images"></select>
+          <button type="button" id="set-slot5-left" title="Move selected root entry to slot #5">
+            Set root #5
+          </button>
+        </div>
+        <div class="pane-path"></div>
+        <div class="breadcrumbs" aria-label="Directory trail"></div>
+        <div class="pane-meta"></div>
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Blks</th>
+              <th>Badge</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </section>
+
+      <section class="pane" id="pane-right">
+        <div class="pane-toolbar">
+          <strong>Destination</strong>
+          <button type="button" id="open-file-right">Open image…</button>
+          <button type="button" id="open-card-right">Open Zulu card…</button>
+          <select id="zulu-pick-right" hidden aria-label="Zulu images"></select>
+          <button type="button" id="set-slot5-right">Set root #5</button>
+        </div>
+        <div class="pane-path"></div>
+        <div class="breadcrumbs" aria-label="Directory trail"></div>
+        <div class="pane-meta"></div>
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Blks</th>
+              <th>Badge</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </section>
+    </div>
+
+    <footer class="actions">
+      <label>
+        Copy as
+        <input id="copy-name" type="text" placeholder="(same name)" size="16" />
+      </label>
+      <label class="checkbox">
+        <input id="rewrite-banks" type="checkbox" checked />
+        Rewrite bank paths
+      </label>
+      <button type="button" id="copy-btn">Copy →</button>
+
+      <span class="sep">|</span>
+      <label>
+        Size (GiB)
+        <input id="size-gib" type="number" min="0.1" step="0.1" value="2" />
+      </label>
+      <label class="checkbox">
+        <input id="force-large" type="checkbox" />
+        Force &gt;8 GiB
+      </label>
+      <div id="capacity-hint" class="capacity-hint"></div>
+      <button type="button" id="format-btn">Format new .img…</button>
+      <label>
+        HD id
+        <input id="hd-id" type="number" min="0" max="7" value="0" />
+      </label>
+      <button type="button" id="create-hd-btn">Create HD on card</button>
+    </footer>
+
+    <div id="status-bar" role="status"></div>
+  </body>
+</html>

@@ -1,0 +1,454 @@
+//! Tauri command surface — mirrors `ensiq` CLI JSON shapes.
+
+use ensiq_core::{
+    copy_entry, create_zulu_hd_image, export_zulu_card, format_asr_image, install_os_on_root,
+    open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
+    Force, MediaKind, OpenSource, PresentationRole, SourceWritePolicy, Volume, ZuluCard,
+    ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
+};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+macro_rules! cmd {
+    ($expr:expr) => {
+        $expr.map_err(|e| e.to_string())
+    };
+}
+
+#[derive(Serialize)]
+pub struct ZuluImageRow {
+    pub id: u8,
+    pub kind: String,
+    pub path: String,
+    pub label_hint: Option<String>,
+}
+
+#[tauri::command]
+pub fn zulu_list(card_dir: String) -> Result<Vec<ZuluImageRow>, String> {
+    let card = cmd!(ZuluCard::open(Path::new(&card_dir)))?;
+    Ok(card
+        .images()
+        .iter()
+        .map(|img| ZuluImageRow {
+            id: img.id,
+            kind: media_kind_str(img.kind).to_string(),
+            path: img.path.display().to_string(),
+            label_hint: img.label_hint.clone(),
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+pub struct CreateHdRow {
+    pub path: String,
+    pub capacity_class: String,
+}
+
+#[tauri::command]
+pub fn zulu_create_hd(
+    card_dir: String,
+    id: u8,
+    size: Option<u64>,
+    label: Option<String>,
+    allocate_only: Option<bool>,
+    seed_dirs: Option<bool>,
+    force: Option<bool>,
+) -> Result<CreateHdRow, String> {
+    let size = size.unwrap_or(DEFAULT_FORMAT_SIZE_BYTES);
+    let label = label.unwrap_or_else(|| "LIBRARY".into());
+    let opts = ZuluCreateOptions {
+        format_image: !allocate_only.unwrap_or(false),
+        force: Force(force.unwrap_or(false)),
+        label: EnsoniqName::new(&label),
+        seed_default_dirs: seed_dirs.unwrap_or(false),
+    };
+    let report = cmd!(create_zulu_hd_image(
+        Path::new(&card_dir),
+        id,
+        size,
+        &opts
+    ))?;
+    Ok(CreateHdRow {
+        path: Path::new(&card_dir)
+            .join(format!("HD{id}.img"))
+            .display()
+            .to_string(),
+        capacity_class: capacity_class_str(report.capacity_class).to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn zulu_export(src: String, dest: String) -> Result<(), String> {
+    cmd!(export_zulu_card(Path::new(&src), Path::new(&dest)))
+}
+
+#[derive(Serialize)]
+pub struct EntryRow {
+    pub index: u8,
+    pub name: String,
+    pub file_type: String,
+    pub size_blocks: u32,
+    pub is_presentation_slot: bool,
+    pub badge: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct VolLsJson {
+    pub path: String,
+    pub dir: String,
+    pub used: u8,
+    pub max: u8,
+    pub presentation_badge: Option<String>,
+    pub entries: Vec<EntryRow>,
+}
+
+#[tauri::command]
+pub fn vol_ls(
+    image: String,
+    dir: Option<String>,
+    dir_path: Option<Vec<String>>,
+) -> Result<VolLsJson, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let dir_label_path = dir_path.clone();
+    let dir_id = if let Some(ref parts) = dir_path {
+        resolve_dir_path(&vol, parts)?
+    } else {
+        resolve_dir(&vol, dir.as_deref())?
+    };
+    let listing = vol
+        .read_dir(dir_id)
+        .map_err(|e| e.to_string())?;
+    let presentation_badge = if dir_id == DirId::ROOT {
+        vol.boot_meta()
+            .ok()
+            .map(|m| m.presentation.badge_label().to_string())
+    } else {
+        None
+    };
+    let entries: Vec<EntryRow> = listing
+        .entries
+        .iter()
+        .map(|e| entry_row(e, presentation_badge.as_deref()))
+        .collect();
+    Ok(VolLsJson {
+        path: image,
+        dir: display_dir(dir.as_deref(), dir_label_path.as_ref()),
+        used: listing.used,
+        max: listing.max,
+        presentation_badge,
+        entries,
+    })
+}
+
+#[derive(Serialize)]
+pub struct CpRow {
+    pub dst_index: u8,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn vol_cp(
+    src: String,
+    dst: String,
+    src_index: u8,
+    src_dir: Option<String>,
+    dst_dir: Option<String>,
+    src_dir_path: Option<Vec<String>>,
+    dst_dir_path: Option<Vec<String>>,
+    name: String,
+    rewrite_banks: bool,
+) -> Result<CpRow, String> {
+    let src_vol = cmd!(Volume::open(Path::new(&src)))?;
+    let mut dst_vol = cmd!(Volume::open_rw(Path::new(&dst)))?;
+    let src_id = if let Some(parts) = src_dir_path {
+        resolve_dir_path(&src_vol, &parts)?
+    } else {
+        resolve_dir(&src_vol, src_dir.as_deref())?
+    };
+    let dst_id = if let Some(parts) = dst_dir_path {
+        resolve_dir_path(&dst_vol, &parts)?
+    } else {
+        resolve_dir(&dst_vol, dst_dir.as_deref())?
+    };
+    let opts = CopyOpts {
+        rewrite_banks,
+        path_remap: None,
+    };
+    let new_index = copy_entry(
+        &src_vol,
+        src_id,
+        src_index,
+        &mut dst_vol,
+        dst_id,
+        &EnsoniqName::new(&name),
+        opts,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(CpRow {
+        dst_index: new_index,
+        name,
+    })
+}
+
+#[derive(Serialize)]
+pub struct FormatRow {
+    pub path: String,
+    pub size: u64,
+    pub capacity_class: String,
+}
+
+#[tauri::command]
+pub fn vol_format(
+    path: String,
+    size: Option<u64>,
+    label: Option<String>,
+    force: Option<bool>,
+) -> Result<FormatRow, String> {
+    let size = size.unwrap_or(DEFAULT_FORMAT_SIZE_BYTES);
+    let label = label.unwrap_or_else(|| "VOLUME".into());
+    let report = format_asr_image(
+        Path::new(&path),
+        size,
+        &EnsoniqName::new(&label),
+        Force(force.unwrap_or(false)),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(FormatRow {
+        path,
+        size,
+        capacity_class: capacity_class_str(report.capacity_class).to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn install_os(volume: String, os_source: String) -> Result<(), String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&volume)))?;
+    install_os_on_root(&mut vol, Path::new(&os_source)).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct BootMetaRow {
+    pub os_present: bool,
+    pub disk_os_version: Option<(u8, u8)>,
+    pub rom_os_version: Option<(u8, u8)>,
+    pub presentation_badge: String,
+    pub presentation_role: String,
+    pub root_slot5: Option<EntryRow>,
+    pub advisories: Vec<String>,
+}
+
+#[tauri::command]
+pub fn boot_meta(image: String) -> Result<BootMetaRow, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let meta = vol.boot_meta().map_err(|e| e.to_string())?;
+    Ok(boot_meta_row(&meta))
+}
+
+#[tauri::command]
+pub fn set_slot5(image: String, index: u8) -> Result<BootMetaRow, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    vol.set_root_slot5(DirId::ROOT, index)
+        .map_err(|e| e.to_string())?;
+    let meta = vol.boot_meta().map_err(|e| e.to_string())?;
+    Ok(boot_meta_row(&meta))
+}
+
+#[derive(Serialize)]
+pub struct OpenRow {
+    pub path: String,
+    pub kind: String,
+    pub write_policy: String,
+    pub used: Option<u8>,
+    pub max: Option<u8>,
+    pub payload: Option<u64>,
+    /// Resolved backing image path for volumes (same as input for raw `.img`).
+    pub volume_path: Option<String>,
+}
+
+#[tauri::command]
+pub fn open_source(path: String) -> Result<OpenRow, String> {
+    let path_buf = PathBuf::from(&path);
+    let opened = open_ensoniq_source(&path_buf).map_err(|e| e.to_string())?;
+    let row = match &opened {
+        OpenSource::Volume(vol) => {
+            let listing = vol.read_dir(DirId::ROOT).map_err(|e| e.to_string())?;
+            OpenRow {
+                path,
+                kind: "volume".into(),
+                write_policy: policy_str(opened.write_policy()).into(),
+                used: Some(listing.used),
+                max: Some(listing.max),
+                payload: None,
+                volume_path: Some(vol.path().display().to_string()),
+            }
+        }
+        OpenSource::SingleFile(sf) => OpenRow {
+            path,
+            kind: "single_file".into(),
+            write_policy: policy_str(opened.write_policy()).into(),
+            used: None,
+            max: None,
+            payload: Some(sf.payload_len()),
+            volume_path: None,
+        },
+        OpenSource::Iso(iso) => OpenRow {
+            path: iso.path.display().to_string(),
+            kind: "iso".into(),
+            write_policy: policy_str(opened.write_policy()).into(),
+            used: None,
+            max: None,
+            payload: None,
+            volume_path: None,
+        },
+    };
+    Ok(row)
+}
+
+#[derive(Serialize)]
+pub struct CapacityPreview {
+    pub size_bytes: u64,
+    pub capacity_class: String,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn capacity_preview(size_bytes: u64) -> CapacityPreview {
+    let class = ensiq_core::classify_capacity(size_bytes);
+    let capacity_class = capacity_class_str(class).to_string();
+    let message = match class {
+        CapacityClass::Recommended => "Within recommended size (≤ 2 GiB).".into(),
+        CapacityClass::WarnLarge => {
+            "Above 2 GiB — warn user; Zulu/ASR may be slow or impractical.".into()
+        }
+        CapacityClass::RefuseOrConfirm => {
+            "Above 8 GiB — requires explicit force/confirm before format or create.".into()
+        }
+    };
+    CapacityPreview {
+        size_bytes,
+        capacity_class,
+        message,
+    }
+}
+
+fn resolve_dir(vol: &Volume, name: Option<&str>) -> Result<DirId, String> {
+    match name {
+        None | Some("ROOT") | Some("root") | Some("") => Ok(DirId::ROOT),
+        Some(n) => vol
+            .open_dir(DirId::ROOT, &EnsoniqName::new(n))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn resolve_dir_path(vol: &Volume, parts: &[String]) -> Result<DirId, String> {
+    let mut id = DirId::ROOT;
+    for part in parts {
+        if part.is_empty() || part.eq_ignore_ascii_case("ROOT") {
+            continue;
+        }
+        id = vol
+            .open_dir(id, &EnsoniqName::new(part))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(id)
+}
+
+fn display_dir(dir: Option<&str>, dir_path: Option<&Vec<String>>) -> String {
+    if let Some(parts) = dir_path {
+        if parts.is_empty() {
+            "ROOT".into()
+        } else {
+            format!("ROOT/{}", parts.join("/"))
+        }
+    } else {
+        dir.unwrap_or("ROOT").to_string()
+    }
+}
+
+fn entry_row(entry: &DirEntry, presentation_badge: Option<&str>) -> EntryRow {
+    let badge = if entry.is_presentation_slot {
+        presentation_badge.map(|s| s.to_string())
+    } else {
+        None
+    };
+    EntryRow {
+        index: entry.index,
+        name: entry.name.to_string(),
+        file_type: file_type_str(entry.file_type).to_string(),
+        size_blocks: entry.size_blocks,
+        is_presentation_slot: entry.is_presentation_slot,
+        badge,
+    }
+}
+
+fn boot_meta_row(meta: &ensiq_core::BootMeta) -> BootMetaRow {
+    BootMetaRow {
+        os_present: meta.os_present,
+        disk_os_version: meta.disk_os_version,
+        rom_os_version: meta.rom_os_version,
+        presentation_badge: meta.presentation.badge_label().to_string(),
+        presentation_role: presentation_role_str(meta.presentation.role).to_string(),
+        root_slot5: meta.root_slot5.as_ref().map(|e| entry_row(e, None)),
+        advisories: meta
+            .advisories
+            .iter()
+            .map(advisory_str)
+            .map(String::from)
+            .collect(),
+    }
+}
+
+fn media_kind_str(k: MediaKind) -> &'static str {
+    match k {
+        MediaKind::HardDisk => "hd",
+        MediaKind::CdRom => "cd",
+        MediaKind::Other => "other",
+    }
+}
+
+fn capacity_class_str(c: CapacityClass) -> &'static str {
+    match c {
+        CapacityClass::Recommended => "recommended",
+        CapacityClass::WarnLarge => "warn_large",
+        CapacityClass::RefuseOrConfirm => "refuse_or_confirm",
+    }
+}
+
+fn file_type_str(ft: FileType) -> &'static str {
+    match ft {
+        FileType::Empty => "empty",
+        FileType::OperatingSystem => "os",
+        FileType::Directory => "dir",
+        FileType::Instrument => "instrument",
+        FileType::Bank => "bank",
+        FileType::Sequence => "sequence",
+        FileType::Song => "song",
+        FileType::SysEx => "sysex",
+        FileType::ParentLink => "parent",
+        FileType::Macro => "macro",
+        FileType::Other(_) => "other",
+    }
+}
+
+fn presentation_role_str(r: PresentationRole) -> &'static str {
+    match r {
+        PresentationRole::Empty => "empty",
+        PresentationRole::MacroAutoload => "macro_autoload",
+        PresentationRole::PostLoadPrompt => "post_load_prompt",
+    }
+}
+
+fn advisory_str(a: &Advisory) -> &'static str {
+    match a {
+        Advisory::RootSlot5NotMacro => "root_slot5_not_macro",
+        Advisory::RootSlot5PresentationOccupied => "root_slot5_presentation_occupied",
+        Advisory::RomMayBeTooOldForDiskOs => "rom_may_be_too_old_for_disk_os",
+    }
+}
+
+fn policy_str(p: SourceWritePolicy) -> &'static str {
+    match p {
+        SourceWritePolicy::WritableRaw => "writable_raw",
+        SourceWritePolicy::ReadOnlySource => "read_only_source",
+    }
+}
