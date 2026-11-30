@@ -21,6 +21,8 @@ pub struct GieblerDiskStore {
     data_base: u64,
     total_blocks: u32,
     bitmap: Vec<u8>,
+    /// `stored_prefix[b]` = count of non-sparse blocks before logical block `b`.
+    stored_prefix: Vec<u32>,
 }
 
 impl GieblerDiskStore {
@@ -57,12 +59,14 @@ impl GieblerDiskStore {
 
         let bitmap = header[bitmap_off..bitmap_off + bitmap_len].to_vec();
         let data_base = HEADER_LEN;
+        let stored_prefix = build_stored_prefix(&bitmap, total_blocks);
 
         Ok(Self {
             file,
             data_base,
             total_blocks,
             bitmap,
+            stored_prefix,
         })
     }
 
@@ -80,13 +84,7 @@ impl GieblerDiskStore {
     }
 
     fn stored_index_before(&self, block: u32) -> u32 {
-        let mut count = 0u32;
-        for b in 0..block {
-            if !self.block_is_sparse(b) {
-                count += 1;
-            }
-        }
-        count
+        self.stored_prefix[block as usize]
     }
 
     pub fn read_logical_block(
@@ -107,6 +105,19 @@ impl GieblerDiskStore {
         self.file.read_exact(dest)?;
         Ok(())
     }
+}
+
+fn build_stored_prefix(bitmap: &[u8], total_blocks: u32) -> Vec<u32> {
+    let mut prefix = Vec::with_capacity(total_blocks as usize + 1);
+    prefix.push(0);
+    for b in 0..total_blocks {
+        let idx = b as usize / 8;
+        let bit = 7 - (b as usize % 8);
+        let sparse = (bitmap[idx] >> bit) & 1 == 1;
+        let prev = *prefix.last().unwrap();
+        prefix.push(prev + u32::from(!sparse));
+    }
+    prefix
 }
 
 pub fn open_disk_volume(path: &Path) -> Result<Volume, AdapterError> {
