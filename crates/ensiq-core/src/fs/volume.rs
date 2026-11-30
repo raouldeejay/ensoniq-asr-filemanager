@@ -1,6 +1,10 @@
 //! Open raw Ensoniq block images and read directories via Seek+Read.
 
-use super::dir::{parse_directory_blocks, DirId, DirListing};
+use super::dir::{
+    parse_dir_entry, parse_directory_blocks, DirId, DirListing, EnsoniqName, DIR_ENTRY_LEN,
+    DIR_SLOT_COUNT,
+};
+use super::file::{extract_efe as extract_efe_impl, open_dir_by_name};
 use crate::image_kind::{sniff_image, ImageKind};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -26,6 +30,12 @@ pub enum VolumeError {
     BadDirId(DirId),
     #[error("image too small for Ensoniq directory at block {0}")]
     Truncated(u32),
+    #[error("no subdirectory named '{0}' under parent directory")]
+    DirNotFound(EnsoniqName),
+    #[error("directory slot {0} is empty or not a file")]
+    EmptySlot(u8),
+    #[error("cannot extract file type {:?} to EFE", _0)]
+    NotExtractable(super::dir::FileType),
 }
 
 /// An open raw Ensoniq (EPS/ASR-family) volume backed by a host file.
@@ -81,6 +91,61 @@ impl Volume {
         }
 
         Ok(parse_directory_blocks(&buf))
+    }
+
+    /// Resolve a subdirectory under `parent` by Ensoniq name (12-char catalog name).
+    pub fn open_dir(&self, parent: DirId, name: &EnsoniqName) -> Result<DirId, VolumeError> {
+        open_dir_by_name(self, parent, name)
+    }
+
+    /// Extract the file in `dir` at physical slot `index` to a Giebler `.efe` at `dest`.
+    pub fn extract_efe(&self, dir: DirId, index: u8, dest: &Path) -> Result<(), VolumeError> {
+        let entry = self.dir_entry_at(dir, index)?;
+        extract_efe_impl(self, &entry, dest)
+    }
+
+    pub(crate) fn image_len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn try_clone_file(&self) -> Result<File, VolumeError> {
+        Ok(self.file.try_clone()?)
+    }
+
+    pub(crate) fn read_block_into(
+        &self,
+        file: &mut File,
+        block: u32,
+        dest: &mut [u8],
+    ) -> Result<(), VolumeError> {
+        let offset = block as u64 * BLOCK_SIZE;
+        if offset.saturating_add(BLOCK_SIZE) > self.len {
+            return Err(VolumeError::Truncated(block));
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(dest)?;
+        Ok(())
+    }
+
+    fn dir_entry_at(&self, dir_id: DirId, index: u8) -> Result<super::dir::DirEntry, VolumeError> {
+        if index as usize >= DIR_SLOT_COUNT {
+            return Err(VolumeError::EmptySlot(index));
+        }
+        let start_block = dir_id.0;
+        let bytes_needed = (ROOT_DIR_BLOCKS as u64) * BLOCK_SIZE;
+        let offset = (start_block as u64) * BLOCK_SIZE;
+        if offset.saturating_add(bytes_needed) > self.len {
+            return Err(VolumeError::Truncated(start_block));
+        }
+
+        let mut file = self.file.try_clone()?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; bytes_needed as usize];
+        file.read_exact(&mut buf)?;
+
+        let off = index as usize * DIR_ENTRY_LEN;
+        parse_dir_entry(&buf[off..off + DIR_ENTRY_LEN], index)
+            .ok_or(VolumeError::EmptySlot(index))
     }
 }
 

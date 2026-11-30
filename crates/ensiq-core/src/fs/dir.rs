@@ -18,6 +18,11 @@ pub struct DirId(pub(crate) u32);
 impl DirId {
     /// Root directory (device blocks 3 and 4).
     pub const ROOT: DirId = DirId(3);
+
+    /// First directory block number on the volume.
+    pub fn block_number(self) -> u32 {
+        self.0
+    }
 }
 
 /// 12-character Ensoniq file/directory name (space-padded on disk).
@@ -25,6 +30,10 @@ impl DirId {
 pub struct EnsoniqName(String);
 
 impl EnsoniqName {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
