@@ -2,14 +2,14 @@
 
 use super::dir::{
     parse_dir_entry, parse_directory_blocks, DirId, DirListing, EnsoniqName, DIR_ENTRY_LEN,
-    DIR_SLOT_COUNT,
+    DIR_MAX_ENTRIES, DIR_SLOT_COUNT,
 };
 use super::file::{extract_efe as extract_efe_impl, open_dir_by_name};
 use crate::GieblerDiskStore;
 use crate::image_kind::{sniff_image, ImageKind};
 use std::cell::RefCell;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const BLOCK_SIZE: u64 = 512;
@@ -17,6 +17,8 @@ const DEVICE_ID_MARK: &[u8; 2] = b"ID";
 const DEVICE_ID_OFF: u64 = 0x26;
 const ROOT_DIR_BLOCKS: u32 = 2;
 const FAT_TRAILER: &[u8; 2] = b"FB";
+pub(crate) const RESERVED_BLOCKS: u32 = 6;
+const OS_BLOCK: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VolumeError {
@@ -40,6 +42,16 @@ pub enum VolumeError {
     NotExtractable(super::dir::FileType),
     #[error("FAT chain cycle at data block {0}")]
     FatChainCycle(u32),
+    #[error("directory already has the maximum of 38 entries")]
+    DirectoryFull,
+    #[error("no free space on volume for {0} blocks")]
+    OutOfSpace(u32),
+    #[error("entry named '{0}' already exists in this directory")]
+    DuplicateName(EnsoniqName),
+    #[error("image is not writable (wrapped or read-only source)")]
+    NotWritable,
+    #[error("EFE source too small or invalid header")]
+    BadEfeSource,
 }
 
 #[derive(Debug)]
@@ -60,6 +72,25 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// Open a **raw** Ensoniq image read/write (linear host file only).
+    pub fn open_rw(path: &Path) -> Result<Self, VolumeError> {
+        let sniff = sniff_image(path)?;
+        if sniff.kind == ImageKind::TranslatorVirtual {
+            return Err(VolumeError::TranslatorNeedsAdapter);
+        }
+
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        validate_device_id_file(&mut file, len)?;
+
+        Ok(Volume {
+            path: path.to_path_buf(),
+            backing: VolumeBacking::Linear(file),
+            byte_offset: 0,
+            len,
+        })
+    }
+
     /// Open a **raw** Ensoniq image at `path` (no Giebler/Translator wrapper).
     pub fn open(path: &Path) -> Result<Self, VolumeError> {
         let sniff = sniff_image(path)?;
@@ -161,8 +192,113 @@ impl Volume {
         extract_efe_impl(self, &entry, dest)
     }
 
+    /// Create a subdirectory under `parent` and return its [`DirId`].
+    pub fn create_dir(&mut self, parent: DirId, name: &EnsoniqName) -> Result<DirId, VolumeError> {
+        self.ensure_writable()?;
+        let listing = self.read_dir(parent)?;
+        if listing.used >= DIR_MAX_ENTRIES {
+            return Err(VolumeError::DirectoryFull);
+        }
+        if listing.entries.iter().any(|e| e.name.as_str() == name.as_str()) {
+            return Err(VolumeError::DuplicateName(name.clone()));
+        }
+
+        let dir_first = self.allocate_contiguous(ROOT_DIR_BLOCKS)?;
+        let dir_second = dir_first + 1;
+        self.init_empty_dir_blocks(dir_first, dir_second, parent)?;
+
+        let slot = self.find_empty_slot(parent, parent != DirId::ROOT)?;
+        let folder = super::dir::DirEntry {
+            name: name.clone(),
+            file_type: super::dir::FileType::Directory,
+            index: slot,
+            size_blocks: ROOT_DIR_BLOCKS,
+            contiguous_blocks: ROOT_DIR_BLOCKS,
+            first_block: dir_first,
+        };
+        self.write_dir_entry(parent, slot, &folder)?;
+
+        Ok(DirId(dir_first))
+    }
+
+    /// Copy a Giebler `.efe` into `dir` as `name`; returns the directory slot used.
+    pub fn put_efe(
+        &mut self,
+        dir: DirId,
+        name: &EnsoniqName,
+        src: &Path,
+    ) -> Result<u8, VolumeError> {
+        self.ensure_writable()?;
+        let listing = self.read_dir(dir)?;
+        if listing.used >= DIR_MAX_ENTRIES {
+            return Err(VolumeError::DirectoryFull);
+        }
+        if listing.entries.iter().any(|e| e.name.as_str() == name.as_str()) {
+            return Err(VolumeError::DuplicateName(name.clone()));
+        }
+
+        let data = std::fs::read(src).map_err(VolumeError::Io)?;
+        if data.len() < BLOCK_SIZE as usize {
+            return Err(VolumeError::BadEfeSource);
+        }
+        let (file_type, _hdr_size, _hdr_contig) = parse_efe_header(&data[..BLOCK_SIZE as usize])?;
+        let payload_blocks = ((data.len() - BLOCK_SIZE as usize) + BLOCK_SIZE as usize - 1)
+            / BLOCK_SIZE as usize;
+        if payload_blocks == 0 {
+            return Err(VolumeError::BadEfeSource);
+        }
+        let payload_blocks = payload_blocks as u32;
+
+        let first = self.allocate_contiguous(payload_blocks)?;
+        for i in 0..payload_blocks {
+            let off = BLOCK_SIZE as usize + i as usize * BLOCK_SIZE as usize;
+            let end = off + BLOCK_SIZE as usize;
+            let chunk = if end <= data.len() {
+                &data[off..end]
+            } else {
+                return Err(VolumeError::BadEfeSource);
+            };
+            self.write_block_into(first + i, chunk)?;
+            self.write_fat_entry(first + i, 1)?;
+        }
+
+        let slot = self.find_empty_slot(dir, dir != DirId::ROOT)?;
+        let entry = super::dir::DirEntry {
+            name: name.clone(),
+            file_type,
+            index: slot,
+            size_blocks: payload_blocks,
+            contiguous_blocks: payload_blocks,
+            first_block: first,
+        };
+        self.write_dir_entry(dir, slot, &entry)?;
+        Ok(slot)
+    }
+
     pub(crate) fn image_len(&self) -> u64 {
         self.len
+    }
+
+    pub(crate) fn write_block_into(&mut self, block: u32, data: &[u8]) -> Result<(), VolumeError> {
+        if data.len() != BLOCK_SIZE as usize {
+            return Err(VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "block buffer length",
+            )));
+        }
+        let offset = block as u64 * BLOCK_SIZE;
+        if offset.saturating_add(BLOCK_SIZE) > self.len {
+            return Err(VolumeError::Truncated(block));
+        }
+        match &mut self.backing {
+            VolumeBacking::Linear(file) => {
+                file.seek(SeekFrom::Start(self.byte_offset + offset))?;
+                file.write_all(data)?;
+                file.flush()?;
+            }
+            VolumeBacking::Giebler(_) => return Err(VolumeError::NotWritable),
+        }
+        Ok(())
     }
 
     pub(crate) fn read_block_into(&self, block: u32, dest: &mut [u8]) -> Result<(), VolumeError> {
@@ -214,10 +350,180 @@ impl Volume {
         parse_dir_entry(&buf[off..off + DIR_ENTRY_LEN], index)
             .ok_or(VolumeError::EmptySlot(index))
     }
+
+    fn ensure_writable(&self) -> Result<(), VolumeError> {
+        match &self.backing {
+            VolumeBacking::Linear(_) => Ok(()),
+            VolumeBacking::Giebler(_) => Err(VolumeError::NotWritable),
+        }
+    }
+
+    fn find_empty_slot(&self, dir_id: DirId, skip_slot_zero: bool) -> Result<u8, VolumeError> {
+        let start = if skip_slot_zero { 1 } else { 0 };
+        let start_block = dir_id.0;
+        let bytes_needed = (ROOT_DIR_BLOCKS as u64) * BLOCK_SIZE;
+        let mut buf = vec![0u8; bytes_needed as usize];
+        for (i, chunk) in buf.chunks_mut(BLOCK_SIZE as usize).enumerate() {
+            self.read_block_into(start_block + i as u32, chunk)?;
+        }
+        for slot in start..DIR_SLOT_COUNT as u8 {
+            let off = slot as usize * DIR_ENTRY_LEN;
+            if buf[off + 1] == 0x00 {
+                return Ok(slot);
+            }
+        }
+        Err(VolumeError::DirectoryFull)
+    }
+
+    fn write_dir_entry(
+        &mut self,
+        dir_id: DirId,
+        slot: u8,
+        entry: &super::dir::DirEntry,
+    ) -> Result<(), VolumeError> {
+        let raw = super::dir::serialize_dir_entry(entry);
+        self.write_dir_entry_raw(dir_id, slot, &raw)
+    }
+
+    fn write_dir_entry_raw(
+        &mut self,
+        dir_id: DirId,
+        slot: u8,
+        raw: &[u8; DIR_ENTRY_LEN],
+    ) -> Result<(), VolumeError> {
+        let byte_off =
+            dir_id.0 as u64 * BLOCK_SIZE + slot as u64 * DIR_ENTRY_LEN as u64;
+        let block0 = (byte_off / BLOCK_SIZE) as u32;
+        let off0 = (byte_off % BLOCK_SIZE) as usize;
+        if off0 + DIR_ENTRY_LEN <= BLOCK_SIZE as usize {
+            let mut block = [0u8; BLOCK_SIZE as usize];
+            self.read_block_into(block0, &mut block)?;
+            block[off0..off0 + DIR_ENTRY_LEN].copy_from_slice(raw);
+            self.write_block_into(block0, &block)
+        } else {
+            let first_len = BLOCK_SIZE as usize - off0;
+            let second_len = DIR_ENTRY_LEN - first_len;
+            let mut block = [0u8; BLOCK_SIZE as usize];
+            self.read_block_into(block0, &mut block)?;
+            block[off0..BLOCK_SIZE as usize].copy_from_slice(&raw[..first_len]);
+            self.write_block_into(block0, &block)?;
+            let mut next = [0u8; BLOCK_SIZE as usize];
+            self.read_block_into(block0 + 1, &mut next)?;
+            next[..second_len].copy_from_slice(&raw[first_len..]);
+            self.write_block_into(block0 + 1, &next)
+        }
+    }
+
+    fn init_empty_dir_blocks(
+        &mut self,
+        first: u32,
+        second: u32,
+        parent: DirId,
+    ) -> Result<(), VolumeError> {
+        let mut b0 = [0u8; BLOCK_SIZE as usize];
+        let parent_link = super::dir::DirEntry {
+            name: EnsoniqName::new(".."),
+            file_type: super::dir::FileType::ParentLink,
+            index: 0,
+            size_blocks: 0,
+            contiguous_blocks: 0,
+            first_block: parent.0,
+        };
+        let raw = super::dir::serialize_dir_entry(&parent_link);
+        b0[..DIR_ENTRY_LEN].copy_from_slice(&raw);
+        self.write_block_into(first, &b0)?;
+        let empty = [0u8; BLOCK_SIZE as usize];
+        self.write_block_into(second, &empty)?;
+        self.write_fat_entry(first, 1)?;
+        self.write_fat_entry(second, 1)?;
+        Ok(())
+    }
+
+    fn total_blocks(&self) -> u32 {
+        (self.len / BLOCK_SIZE) as u32
+    }
+
+    fn read_fat_entry(&self, block: u32) -> Result<u32, VolumeError> {
+        super::file::read_fat_entry(self, block)
+    }
+
+    fn write_fat_entry(&mut self, block: u32, value: u32) -> Result<(), VolumeError> {
+        use super::file::{FAT_ENTRIES_PER_BLOCK, FAT_START_BLOCK};
+        let fat_sector = FAT_START_BLOCK + (block / FAT_ENTRIES_PER_BLOCK) as u64;
+        let entry_index = block % FAT_ENTRIES_PER_BLOCK;
+        let offset = fat_sector * BLOCK_SIZE + (entry_index as u64) * 3;
+        if offset + 3 > self.len {
+            return Err(VolumeError::Truncated(block));
+        }
+        let block_index = (offset / BLOCK_SIZE) as u32;
+        let in_block = (offset % BLOCK_SIZE) as usize;
+        let mut block_buf = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(block_index, &mut block_buf)?;
+        block_buf[in_block] = ((value >> 16) & 0xFF) as u8;
+        block_buf[in_block + 1] = ((value >> 8) & 0xFF) as u8;
+        block_buf[in_block + 2] = (value & 0xFF) as u8;
+        self.write_block_into(block_index, &block_buf)
+    }
+
+    fn allocate_contiguous(&mut self, need: u32) -> Result<u32, VolumeError> {
+        let total = self.total_blocks();
+        if total < RESERVED_BLOCKS + need {
+            return Err(VolumeError::OutOfSpace(need));
+        }
+        let last_start = total - need;
+        'search: for start in RESERVED_BLOCKS..=last_start {
+            let mut ok = true;
+            for off in 0..need {
+                let b = start + off;
+                if b >= total {
+                    ok = false;
+                    break;
+                }
+                let fat = self.read_fat_entry(b)?;
+                if fat != 0 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue 'search;
+            }
+            self.adjust_free_blocks(-(need as i32))?;
+            return Ok(start);
+        }
+        Err(VolumeError::OutOfSpace(need))
+    }
+
+    fn adjust_free_blocks(&mut self, delta: i32) -> Result<(), VolumeError> {
+        let mut block = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(OS_BLOCK, &mut block)?;
+        let mut free = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+        if delta < 0 {
+            free = free.saturating_sub((-delta) as u32);
+        } else {
+            free = free.saturating_add(delta as u32);
+        }
+        block[0..4].copy_from_slice(&free.to_be_bytes());
+        self.write_block_into(OS_BLOCK, &block)
+    }
+}
+
+fn parse_efe_header(header: &[u8]) -> Result<(super::dir::FileType, u32, u32), VolumeError> {
+    if header.len() < 0x3A || header[0] != 0x0D || header[1] != 0x0A {
+        return Err(VolumeError::BadEfeSource);
+    }
+    let file_type = super::dir::FileType::from_u8(header[0x32]);
+    let size_blocks = u16::from_be_bytes([header[0x34], header[0x35]]) as u32;
+    let contiguous = u16::from_be_bytes([header[0x36], header[0x37]]) as u32;
+    Ok((file_type, size_blocks, contiguous))
 }
 
 fn validate_device_id(file: &mut File, len: u64) -> Result<(), VolumeError> {
     validate_device_id_at(file, len, 0)
+}
+
+pub(crate) fn validate_device_id_file(file: &mut File, len: u64) -> Result<(), VolumeError> {
+    validate_device_id(file, len)
 }
 
 fn validate_device_id_at(file: &mut File, len: u64, base: u64) -> Result<(), VolumeError> {

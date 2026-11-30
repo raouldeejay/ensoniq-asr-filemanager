@@ -11,7 +11,9 @@ pub use adapters::{
     OpenSource, SingleFileSource, SourceWritePolicy,
 };
 pub use fs::{
-    DirEntry, DirId, DirListing, EnsoniqName, FileType, Volume, VolumeError, DIR_MAX_ENTRIES,
+    classify_capacity, format_asr_image, AvailableSpace, CapacityClass, CapacityPolicyError, DirEntry,
+    DirId, DirListing, EnsoniqName, FileType, Force, FormatError, FormatReport, Volume,
+    VolumeError, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
 };
 pub use image_kind::{sniff_image, ImageKind, ImageSniffError, SniffResult};
 pub use storage::{StorageError, StorageRoot};

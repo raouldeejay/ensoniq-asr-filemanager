@@ -155,6 +155,24 @@ pub(crate) fn parse_dir_entry(raw: &[u8], index: u8) -> Option<DirEntry> {
     })
 }
 
+/// Pack one 26-byte directory entry for writing (big-endian).
+pub(crate) fn serialize_dir_entry(entry: &DirEntry) -> [u8; DIR_ENTRY_LEN] {
+    let mut raw = [0u8; DIR_ENTRY_LEN];
+    raw[1] = entry.file_type.as_u8();
+    let name_bytes = entry.name.as_str().as_bytes();
+    let n = name_bytes.len().min(12);
+    raw[2..2 + n].copy_from_slice(&name_bytes[..n]);
+    for b in &mut raw[2 + n..14] {
+        *b = b' ';
+    }
+    let size_blocks = entry.size_blocks.min(u16::MAX as u32) as u16;
+    let contiguous = entry.contiguous_blocks.min(u16::MAX as u32) as u16;
+    raw[14..16].copy_from_slice(&size_blocks.to_be_bytes());
+    raw[16..18].copy_from_slice(&contiguous.to_be_bytes());
+    raw[18..22].copy_from_slice(&entry.first_block.to_be_bytes());
+    raw
+}
+
 pub(crate) fn parse_directory_blocks(data: &[u8]) -> DirListing {
     let mut entries = Vec::new();
     for i in 0..DIR_SLOT_COUNT {
