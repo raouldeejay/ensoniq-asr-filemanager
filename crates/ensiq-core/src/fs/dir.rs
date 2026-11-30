@@ -1,0 +1,166 @@
+//! Directory entries and listings for Ensoniq volumes.
+
+/// Maximum user-visible entries per directory (ASR/EPS UI numbering 1–38).
+pub const DIR_MAX_ENTRIES: u8 = 38;
+
+/// Physical slots in a two-block directory (indices 0..=38).
+pub const DIR_SLOT_COUNT: usize = 39;
+
+pub const DIR_ENTRY_LEN: usize = 26;
+
+/// Handle to a directory on the volume.
+///
+/// Root uses blocks 3–4. Subdirectories use the first-block pointer from their
+/// folder entry (implemented in later tasks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirId(pub(crate) u32);
+
+impl DirId {
+    /// Root directory (device blocks 3 and 4).
+    pub const ROOT: DirId = DirId(3);
+}
+
+/// 12-character Ensoniq file/directory name (space-padded on disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsoniqName(String);
+
+impl EnsoniqName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn from_disk_bytes(bytes: &[u8]) -> Self {
+        let s = std::str::from_utf8(bytes).unwrap_or("");
+        Self(s.trim_end_matches(' ').trim_end_matches('\0').to_string())
+    }
+}
+
+impl std::fmt::Display for EnsoniqName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Ensoniq directory entry file type codes (EPS/ASR family).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FileType {
+    Empty = 0x00,
+    OperatingSystem = 0x01,
+    Directory = 0x02,
+    Instrument = 0x03,
+    Bank = 0x04,
+    Sequence = 0x05,
+    Song = 0x06,
+    SysEx = 0x07,
+    ParentLink = 0x08,
+    Macro = 0x09,
+    /// EPS-16+ / ASR extended types and unknown codes.
+    Other(u8),
+}
+
+impl FileType {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0x00 => Self::Empty,
+            0x01 => Self::OperatingSystem,
+            0x02 => Self::Directory,
+            0x03 => Self::Instrument,
+            0x04 => Self::Bank,
+            0x05 => Self::Sequence,
+            0x06 => Self::Song,
+            0x07 => Self::SysEx,
+            0x08 => Self::ParentLink,
+            0x09 => Self::Macro,
+            other => Self::Other(other),
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Empty => 0x00,
+            Self::OperatingSystem => 0x01,
+            Self::Directory => 0x02,
+            Self::Instrument => 0x03,
+            Self::Bank => 0x04,
+            Self::Sequence => 0x05,
+            Self::Song => 0x06,
+            Self::SysEx => 0x07,
+            Self::ParentLink => 0x08,
+            Self::Macro => 0x09,
+            Self::Other(v) => v,
+        }
+    }
+
+    /// User-facing file/folder (excludes empty slots and parent-directory links).
+    pub fn is_listed(self) -> bool {
+        !matches!(self, Self::Empty | Self::ParentLink)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: EnsoniqName,
+    pub file_type: FileType,
+    /// Slot index within the directory (0..=38).
+    pub index: u8,
+    pub size_blocks: u32,
+    pub contiguous_blocks: u32,
+    pub first_block: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirListing {
+    pub entries: Vec<DirEntry>,
+    pub used: u8,
+    pub max: u8,
+}
+
+/// Parse one 26-byte directory entry (big-endian multi-byte fields).
+pub(crate) fn parse_dir_entry(raw: &[u8], index: u8) -> Option<DirEntry> {
+    if raw.len() < DIR_ENTRY_LEN {
+        return None;
+    }
+    // Layout (0-based): [0]=type-dep, [1]=file type, [2..14]=name,
+    // [14..16]=size blocks BE, [16..18]=contiguous BE, [18..22]=first block BE.
+    let file_type = FileType::from_u8(raw[1]);
+    if !file_type.is_listed() {
+        return None;
+    }
+    let name = EnsoniqName::from_disk_bytes(&raw[2..14]);
+    let size_blocks = u16::from_be_bytes([raw[14], raw[15]]) as u32;
+    let contiguous_blocks = u16::from_be_bytes([raw[16], raw[17]]) as u32;
+    let first_block = u32::from_be_bytes([raw[18], raw[19], raw[20], raw[21]]);
+    let size_blocks = if size_blocks == 0 {
+        contiguous_blocks
+    } else {
+        size_blocks
+    };
+    Some(DirEntry {
+        name,
+        file_type,
+        index,
+        size_blocks,
+        contiguous_blocks,
+        first_block,
+    })
+}
+
+pub(crate) fn parse_directory_blocks(data: &[u8]) -> DirListing {
+    let mut entries = Vec::new();
+    for i in 0..DIR_SLOT_COUNT {
+        let off = i * DIR_ENTRY_LEN;
+        if off + DIR_ENTRY_LEN > data.len() {
+            break;
+        }
+        if let Some(entry) = parse_dir_entry(&data[off..off + DIR_ENTRY_LEN], i as u8) {
+            entries.push(entry);
+        }
+    }
+    let used = entries.len() as u8;
+    DirListing {
+        entries,
+        used,
+        max: DIR_MAX_ENTRIES,
+    }
+}

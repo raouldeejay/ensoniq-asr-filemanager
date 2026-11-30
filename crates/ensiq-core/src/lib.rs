@@ -1,9 +1,13 @@
 //! Core library for Ensoniq ASR disk management (ZuluSCSI + Ensoniq FS).
 
+mod fs;
 mod image_kind;
 mod storage;
 mod zulu;
 
+pub use fs::{
+    DirEntry, DirId, DirListing, EnsoniqName, FileType, Volume, VolumeError, DIR_MAX_ENTRIES,
+};
 pub use image_kind::{sniff_image, ImageKind, ImageSniffError, SniffResult};
-pub use storage::{StorageRoot, StorageError};
+pub use storage::{StorageError, StorageRoot};
 pub use zulu::{default_asr_ids, MediaKind, ZuluCard, ZuluError, ZuluImage};
