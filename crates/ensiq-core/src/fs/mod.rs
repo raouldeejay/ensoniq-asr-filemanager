@@ -15,7 +15,8 @@ pub use capacity::{
     DEFAULT_FORMAT_SIZE_BYTES,
 };
 pub use dir::{
-    DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_MAX_ENTRIES, ROOT_PRESENTATION_SLOT,
+    DirEntry, DirId, DirListing, EnsoniqName, FileType, DIR_ENTRY_LEN, DIR_MAX_ENTRIES,
+    ROOT_PRESENTATION_SLOT,
 };
 pub use format::{
     format_asr_image, format_asr_image_with_available, AvailableSpace, FormatError, FormatReport,

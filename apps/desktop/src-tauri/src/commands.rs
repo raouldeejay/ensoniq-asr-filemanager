@@ -1,13 +1,19 @@
 //! Tauri command surface — mirrors `ensiq` CLI JSON shapes.
 
 use ensiq_core::{
-    build_cross_volume_path_remap, copy_entry, create_zulu_hd_image, export_zulu_card,
-    format_asr_image, install_os_on_root,
+    build_cross_volume_path_remap, copy_disk_entries, copy_entry, create_zulu_hd_image,
+    export_zulu_card, format_asr_image, import_host_path, inspect_bank_paths, install_os_on_root,
+    move_disk_entries, place_root_slot5, remove_disk_entries, reset_banks_in_folder,
+    retarget_bank_labels, audit_zulu_images,
+    sort_directory_by_name,
     open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
+    FolderDepth,
+    ASR_MAX_FOLDER_DEPTH,
     Force, MediaKind, OpenSource, PresentationRole, SourceWritePolicy, Volume, ZuluCard,
     ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
 };
 use serde::Serialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 macro_rules! cmd {
@@ -22,19 +28,31 @@ pub struct ZuluImageRow {
     pub kind: String,
     pub path: String,
     pub label_hint: Option<String>,
+    pub device_id: Option<u8>,
+    pub volume_label: Option<String>,
+    pub expected_device: u8,
+    pub notes: Vec<String>,
 }
 
 #[tauri::command]
 pub fn zulu_list(card_dir: String) -> Result<Vec<ZuluImageRow>, String> {
     let card = cmd!(ZuluCard::open(Path::new(&card_dir)))?;
+    let notes = audit_zulu_images(card.images());
     Ok(card
         .images()
         .iter()
-        .map(|img| ZuluImageRow {
-            id: img.id,
-            kind: media_kind_str(img.kind).to_string(),
-            path: img.path.display().to_string(),
-            label_hint: img.label_hint.clone(),
+        .map(|img| {
+            let note = notes.iter().find(|n| n.path == img.path.display().to_string());
+            ZuluImageRow {
+                id: img.id,
+                kind: media_kind_str(img.kind).to_string(),
+                path: img.path.display().to_string(),
+                label_hint: img.label_hint.clone(),
+                device_id: note.and_then(|n| n.device_id),
+                volume_label: note.and_then(|n| n.label7.clone()),
+                expected_device: img.id.saturating_add(1),
+                notes: note.map(|n| n.messages.clone()).unwrap_or_default(),
+            }
         })
         .collect())
 }
@@ -253,8 +271,7 @@ pub fn boot_meta(image: String) -> Result<BootMetaRow, String> {
 #[tauri::command]
 pub fn set_slot5(image: String, index: u8) -> Result<BootMetaRow, String> {
     let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
-    vol.set_root_slot5(DirId::ROOT, index)
-        .map_err(|e| e.to_string())?;
+    place_root_slot5(&mut vol, index).map_err(|e| e.to_string())?;
     let meta = vol.boot_meta().map_err(|e| e.to_string())?;
     Ok(boot_meta_row(&meta))
 }
@@ -276,7 +293,7 @@ pub fn open_source(path: String) -> Result<OpenRow, String> {
     let path_buf = PathBuf::from(&path);
     let opened = open_ensoniq_source(&path_buf).map_err(|e| e.to_string())?;
     let row = match &opened {
-        OpenSource::Volume(vol) => {
+        OpenSource::Volume(vol) | OpenSource::ReadOnlyVolume(vol) => {
             let listing = vol.read_dir(DirId::ROOT).map_err(|e| e.to_string())?;
             OpenRow {
                 path,
@@ -432,7 +449,7 @@ fn file_type_str(ft: FileType) -> &'static str {
         FileType::SysEx => "sysex",
         FileType::ParentLink => "parent",
         FileType::Macro => "macro",
-        FileType::Other(_) => "other",
+        FileType::Other(_) => ft.label(),
     }
 }
 
@@ -450,6 +467,418 @@ fn advisory_str(a: &Advisory) -> &'static str {
         Advisory::RootSlot5PresentationOccupied => "root_slot5_presentation_occupied",
         Advisory::RomMayBeTooOldForDiskOs => "rom_may_be_too_old_for_disk_os",
     }
+}
+
+#[derive(Serialize)]
+pub struct HostRow {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub file_type: String,
+}
+
+fn host_type_label(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "dir".into();
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return "file".into(),
+    };
+    let mut header = [0u8; 0x33];
+    if file.read(&mut header).ok() != Some(header.len()) {
+        return "file".into();
+    }
+    if header[0x2F] != 0x0D || header[0x31] != 0x1A {
+        return "file".into();
+    }
+    FileType::from_u8(header[0x32]).label().into()
+}
+
+#[tauri::command]
+pub fn host_ls(path: String) -> Result<Vec<HostRow>, String> {
+    let mut rows = Vec::new();
+    for ent in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let file_type = ent.file_type().map_err(|e| e.to_string())?;
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
+        let ext = name.rsplit('.').next();
+        let is_efe = ext.is_some_and(|e| e.eq_ignore_ascii_case("efe") || e.eq_ignore_ascii_case("efa"));
+        let is_image = ext.is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "img" | "iso" | "hfe" | "ede" | "eda" | "gkh" | "dmg" | "cdr"
+            )
+        });
+        if is_dir || is_efe || is_image {
+            let path = ent.path();
+            let kind = if is_image && !is_dir {
+                "image".to_string()
+            } else {
+                host_type_label(&path, is_dir)
+            };
+            rows.push(HostRow {
+                file_type: kind,
+                name,
+                path: path.display().to_string(),
+                is_dir,
+            });
+        }
+    }
+    rows.sort_by_key(|row| row.name.to_ascii_uppercase());
+    Ok(rows)
+}
+
+#[derive(Serialize)]
+pub struct TransferNoteRow {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct TransferRow {
+    pub copied: usize,
+    pub notes: Vec<TransferNoteRow>,
+}
+
+fn transfer_row(report: ensiq_core::TransferReport) -> TransferRow {
+    TransferRow {
+        copied: report.copied,
+        notes: report
+            .notes
+            .into_iter()
+            .map(|n| TransferNoteRow {
+                path: n.path,
+                reason: n.reason,
+            })
+            .collect(),
+    }
+}
+
+#[tauri::command]
+pub fn vol_import(
+    volume: String,
+    dir_path: Vec<String>,
+    sources: Vec<String>,
+    folder_depth: u8,
+) -> Result<TransferRow, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&volume)))?;
+    let dir = resolve_dir_path(&vol, &dir_path)?;
+    let mut combined = ensiq_core::TransferReport {
+        copied: 0,
+        notes: Vec::new(),
+    };
+    for source in sources {
+        let report = import_host_path(
+            &mut vol,
+            dir,
+            Path::new(&source),
+            folder_depth,
+            ASR_MAX_FOLDER_DEPTH,
+        )
+        .map_err(|e| e.to_string())?;
+        combined.copied += report.copied;
+        combined.notes.extend(report.notes);
+    }
+    Ok(transfer_row(combined))
+}
+
+#[tauri::command]
+pub fn vol_copy_many(
+    src: String,
+    dst: String,
+    indexes: Vec<u8>,
+    src_dir_path: Vec<String>,
+    dst_dir_path: Vec<String>,
+    folder_depth: u8,
+    rewrite_banks: bool,
+) -> Result<TransferRow, String> {
+    let src_vol = cmd!(Volume::open(Path::new(&src)))?;
+    let mut dst_vol = cmd!(Volume::open_rw(Path::new(&dst)))?;
+    let (src_id, src_chain) = resolve_chain(&src_vol, &src_dir_path)?;
+    let (dst_id, dst_chain) = resolve_chain(&dst_vol, &dst_dir_path)?;
+    let path_remap = if rewrite_banks {
+        Some(cmd!(build_cross_volume_path_remap(&src_vol, &dst_vol))?)
+    } else {
+        None
+    };
+    let opts = CopyOpts {
+        rewrite_banks,
+        path_remap,
+    };
+    let report = copy_disk_entries(
+        &src_vol,
+        src_id,
+        &indexes,
+        &mut dst_vol,
+        dst_id,
+        &src_chain,
+        &dst_chain,
+        FolderDepth {
+            current: folder_depth,
+            max: ASR_MAX_FOLDER_DEPTH,
+        },
+        opts,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(transfer_row(report))
+}
+
+#[derive(Serialize)]
+pub struct BankTrackRow {
+    pub label: String,
+    pub device: u8,
+    pub disk_name: String,
+    pub slots: Vec<u8>,
+    pub resolved: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct BankMapRow {
+    pub this_device: u8,
+    pub this_disk: String,
+    pub tracks: Vec<BankTrackRow>,
+}
+
+#[tauri::command]
+pub fn vol_bank_map(image: String, dir_path: Vec<String>, index: u8) -> Result<BankMapRow, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let dir = resolve_dir_path(&vol, &dir_path)?;
+    let view = inspect_bank_paths(&vol, dir, index).map_err(|e| e.to_string())?;
+    Ok(BankMapRow {
+        this_device: view.this_device,
+        this_disk: view.this_disk,
+        tracks: view
+            .tracks
+            .into_iter()
+            .map(|track| BankTrackRow {
+                label: track.label.to_string(),
+                device: track.device,
+                disk_name: track.disk_name,
+                slots: track.slots,
+                resolved: track.resolved,
+            })
+            .collect(),
+    })
+}
+
+fn resolve_chain(vol: &Volume, parts: &[String]) -> Result<(DirId, Vec<u8>), String> {
+    let mut id = DirId::ROOT;
+    let mut chain = Vec::new();
+    for part in parts {
+        if part.is_empty() || part.eq_ignore_ascii_case("ROOT") {
+            continue;
+        }
+        let listing = vol.read_dir(id).map_err(|e| e.to_string())?;
+        let entry = listing
+            .entries
+            .iter()
+            .find(|e| e.name.as_str() == part && e.file_type == FileType::Directory)
+            .ok_or_else(|| format!("no folder named {part}"))?;
+        chain.push(entry.index);
+        id = vol
+            .open_dir(id, &EnsoniqName::new(part.clone()))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok((id, chain))
+}
+
+fn folder_name(raw: &str) -> Result<EnsoniqName, String> {
+    let name = raw.trim().to_ascii_uppercase();
+    if name.is_empty() {
+        return Err("Type a folder name (12 characters or fewer).".into());
+    }
+    if name.len() > 12 {
+        return Err("Folder name is longer than 12 characters.".into());
+    }
+    if let Some(bad) = name.chars().find(|ch| {
+        !ch.is_ascii_alphanumeric() && *ch != ' ' && *ch != '-' && *ch != '_'
+    }) {
+        return Err(format!(
+            "The sampler name cannot contain '{bad}'. Use letters, digits, space, hyphen, or underscore."
+        ));
+    }
+    Ok(EnsoniqName::new(name))
+}
+
+fn is_bank_type(file_type: FileType) -> bool {
+    matches!(
+        file_type,
+        FileType::Bank | FileType::Other(0x17) | FileType::Other(0x1E)
+    )
+}
+
+#[tauri::command]
+pub fn vol_fix_bank_labels(
+    image: String,
+    dir_path: Vec<String>,
+    indexes: Vec<u8>,
+) -> Result<usize, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let dir = resolve_dir_path(&vol, &dir_path)?;
+    let indexes = if indexes.is_empty() {
+        vol.read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .entries
+            .iter()
+            .filter(|e| is_bank_type(e.file_type))
+            .map(|e| e.index)
+            .collect()
+    } else {
+        indexes
+    };
+    retarget_bank_labels(&mut vol, dir, &indexes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn vol_mkdir(image: String, dir_path: Vec<String>, name: String) -> Result<String, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let dir = resolve_dir_path(&vol, &dir_path)?;
+    let name = folder_name(&name)?;
+    vol.create_dir(dir, &name).map_err(|e| e.to_string())?;
+    Ok(name.to_string())
+}
+
+#[derive(Serialize)]
+pub struct MoveRow {
+    pub moved: usize,
+    pub folder: String,
+}
+
+#[tauri::command]
+pub fn vol_move(
+    image: String,
+    dir_path: Vec<String>,
+    indexes: Vec<u8>,
+    folder: String,
+) -> Result<MoveRow, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let (src, src_chain) = resolve_chain(&vol, &dir_path)?;
+    let name = folder_name(&folder)?;
+    let listing = vol.read_dir(src).map_err(|e| e.to_string())?;
+    let existing = listing
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == name.as_str());
+    let (dst, dst_slot) = if let Some(entry) = existing {
+        if entry.file_type != FileType::Directory {
+            return Err(format!("{} is already a file in this folder.", name));
+        }
+        let slot = entry.index;
+        let dst = vol.open_dir(src, &name).map_err(|e| e.to_string())?;
+        (dst, slot)
+    } else {
+        vol.create_dir(src, &name).map_err(|e| e.to_string())?;
+        let created = vol
+            .read_dir(src)
+            .map_err(|e| e.to_string())?
+            .entries
+            .into_iter()
+            .find(|e| e.name.as_str() == name.as_str())
+            .ok_or_else(|| format!("folder {name} was not created"))?;
+        let dst = vol.open_dir(src, &name).map_err(|e| e.to_string())?;
+        (dst, created.index)
+    };
+    let moving: Vec<u8> = indexes.into_iter().filter(|index| *index != dst_slot).collect();
+    if moving.is_empty() {
+        return Err("Select the files to move into the folder.".into());
+    }
+    let mut dst_chain = src_chain.clone();
+    dst_chain.push(dst_slot);
+    let moved = move_disk_entries(&mut vol, src, &src_chain, &moving, dst, &dst_chain)
+        .map_err(|e| e.to_string())?;
+    Ok(MoveRow {
+        moved,
+        folder: name.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn vol_remove(image: String, dir_path: Vec<String>, indexes: Vec<u8>) -> Result<(), String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let dir = resolve_dir_path(&vol, &dir_path)?;
+    remove_disk_entries(&mut vol, dir, &indexes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn vol_sort(image: String, dir_path: Vec<String>) -> Result<(), String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let (dir, chain) = resolve_chain(&vol, &dir_path)?;
+    sort_directory_by_name(&mut vol, dir, &chain).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct IdentityRow {
+    pub device_id: u8,
+    pub label: String,
+}
+
+#[tauri::command]
+pub fn vol_identity(image: String) -> Result<IdentityRow, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let id = vol.identity().map_err(|e| e.to_string())?;
+    Ok(IdentityRow {
+        device_id: id.device_id,
+        label: disk_label7(&id.volume_label),
+    })
+}
+
+fn disk_label7(label: &[u8; 12]) -> String {
+    String::from_utf8_lossy(&label[..7])
+        .trim_end_matches([' ', '\0'])
+        .to_string()
+}
+
+#[tauri::command]
+pub fn vol_set_identity(image: String, device_id: u8, label: String) -> Result<IdentityRow, String> {
+    if device_id > 8 {
+        return Err("Device byte is 0 for the floppy, or 1–8 for SCSI ids 0–7.".into());
+    }
+    let name = folder_name(&label)?;
+    let stored: String = name.as_str().chars().take(7).collect();
+    let stored_name = EnsoniqName::new(stored);
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    vol.set_volume_identity(device_id, &stored_name)
+        .map_err(|e| e.to_string())?;
+    Ok(IdentityRow {
+        device_id,
+        label: stored_name.to_string(),
+    })
+}
+
+#[derive(Serialize)]
+pub struct BankResetRow {
+    pub patched: usize,
+    pub skipped: usize,
+    pub folder: String,
+    pub other_labels: Vec<String>,
+}
+
+#[tauri::command]
+pub fn vol_reset_banks(
+    image: String,
+    dir_path: Vec<String>,
+    override_labels: bool,
+) -> Result<BankResetRow, String> {
+    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let (dir, chain) = resolve_chain(&vol, &dir_path)?;
+    let report =
+        reset_banks_in_folder(&mut vol, dir, &chain, override_labels).map_err(|e| e.to_string())?;
+    let folder = dir_path
+        .last()
+        .cloned()
+        .filter(|part| !part.is_empty())
+        .unwrap_or_else(|| "ROOT".into());
+    Ok(BankResetRow {
+        patched: report.patched,
+        skipped: report.skipped,
+        folder,
+        other_labels: report.other_labels,
+    })
 }
 
 fn policy_str(p: SourceWritePolicy) -> &'static str {

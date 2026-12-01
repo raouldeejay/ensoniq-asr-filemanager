@@ -1,6 +1,5 @@
 //! Install user-supplied ASR OS onto a volume root.
 
-use crate::image_kind::{sniff_image, ImageKind};
 use crate::{DirEntry, DirId, EnsoniqName, FileType, Volume, VolumeError, BLOCK_SIZE};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -68,11 +67,6 @@ fn install_from_efa(vol: &mut Volume, path: &Path) -> Result<(), OsInstallError>
 }
 
 fn install_from_volume(vol: &mut Volume, path: &Path) -> Result<(), OsInstallError> {
-    let sniff = sniff_image(path).map_err(|_| OsInstallError::UnsupportedSource)?;
-    if sniff.kind == ImageKind::TranslatorVirtual {
-        return Err(OsInstallError::UnsupportedSource);
-    }
-
     let donor = Volume::open(path).map_err(|_| OsInstallError::SourceOpen)?;
     let listing = donor.read_dir(DirId::ROOT)?;
     let os_entry = listing

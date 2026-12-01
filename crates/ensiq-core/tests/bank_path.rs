@@ -1,8 +1,11 @@
 //! Bank path remapping and cross-volume copy (synthetic bank layout).
 
 use ensiq_core::{
-    build_cross_volume_path_remap, copy_entry, format_asr_image, remap_bank_paths, CopyError,
-    CopyOpts, DirId, EnsoniqName, FileType, Force, PathRemap, RemapReport, Volume, BLOCK_SIZE,
+    build_cross_volume_path_remap, copy_disk_entries, copy_entry, format_asr_image, inspect_bank_paths,
+    move_disk_entries, place_root_slot5, remap_bank_paths, reset_banks_in_folder,
+    retarget_bank_labels, retarget_banks_under, sort_directory_by_name, CopyError, CopyOpts, DirId,
+    EnsoniqName,
+    FileType, Force, PathRemap, RemapReport, Volume, BLOCK_SIZE,
 };
 use std::fs::File;
 use std::io::Write;
@@ -377,4 +380,823 @@ fn test_build_cross_volume_path_remap_rewrites_bank_ipt_record() {
     assert_eq!(dev, 6);
     assert_eq!(vol, "DSTVOL");
     assert_eq!(path, vec![dst_lib_root_slot, dst_tone_slot]);
+}
+
+/// Thoralt Franz, *The Ensoniq Bank Format* 0.7: FIB words are little-endian.
+/// Pointer 0 low byte is the device; high bytes of the first seven pointers are the
+/// 7-character disk name. Later pointer low bytes are directory indices, ended by 0.
+fn write_thoralt_header(buf: &mut [u8], machine_id: u32) {
+    buf[0..4].copy_from_slice(&0x60u32.to_le_bytes()); // 0x60 << 4 = 1536 bytes
+    buf[4..8].copy_from_slice(&machine_id.to_le_bytes());
+}
+
+fn write_thoralt_fib(buf: &mut [u8], off: usize, asr: bool, device: u8, disk: &[u8; 7], path: &[u8]) {
+    let nptr = if asr { 13 } else { 7 };
+    buf[off..off + 2].copy_from_slice(&0xFF00u16.to_le_bytes());
+    for i in 0..nptr {
+        let lo = if i == 0 {
+            device
+        } else if i - 1 < path.len() {
+            path[i - 1]
+        } else {
+            0
+        };
+        let hi = if i < 7 { disk[i] } else { 0xFE };
+        let word = u16::from(lo) | (u16::from(hi) << 8);
+        let at = off + 2 + i * 2;
+        buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn read_thoralt_fib(buf: &[u8], off: usize, asr: bool) -> (u8, [u8; 7], Vec<u8>) {
+    let n_idx = if asr { 12 } else { 6 };
+    let device = buf[off + 2];
+    let mut disk = [0u8; 7];
+    for i in 0..7 {
+        disk[i] = buf[off + 2 + i * 2 + 1];
+    }
+    let mut path = Vec::new();
+    for i in 0..n_idx {
+        let lo = buf[off + 4 + i * 2];
+        if lo == 0 || lo > 38 {
+            break;
+        }
+        path.push(lo);
+    }
+    (device, disk, path)
+}
+
+#[test]
+fn test_remap_thoralt_asr_fib_rewrites_device_disk_name_and_indices() {
+    let mut bank = vec![0u8; 512];
+    write_thoralt_header(&mut bank, 0x0000_C034);
+    let src_disk = *b"SRCVOL ";
+    write_thoralt_fib(&mut bank, 0x22, true, 4, &src_disk, &[1, 2]);
+    write_thoralt_fib(&mut bank, 0x22 + 28, true, 4, &src_disk, &[1, 5]);
+
+    let mut dst_label = [b' '; 12];
+    dst_label[..6].copy_from_slice(b"DSTVOL");
+    let mut map = PathRemap::new(6, dst_label);
+    map.insert_path(vec![1, 2], vec![3, 4]);
+    map.insert_path(vec![1, 5], vec![3, 8]);
+
+    let report = remap_bank_paths(&mut bank, &map).expect("remap");
+    assert_eq!(report, RemapReport { patched: 2, unmatched: 0 });
+
+    let (d0, disk0, p0) = read_thoralt_fib(&bank, 0x22, true);
+    assert_eq!(d0, 6);
+    assert_eq!(&disk0, b"DSTVOL ");
+    assert_eq!(p0, vec![3, 4]);
+
+    let (d1, disk1, p1) = read_thoralt_fib(&bank, 0x22 + 28, true);
+    assert_eq!(d1, 6);
+    assert_eq!(&disk1, b"DSTVOL ");
+    assert_eq!(p1, vec![3, 8]);
+    // ASR-only pointer high bytes (undocumented) stay 0xFE.
+    assert_eq!(bank[0x22 + 0x10 + 1], 0xFE);
+}
+
+#[test]
+fn test_remap_thoralt_eps_fibs_use_16_byte_stride() {
+    let mut bank = vec![0u8; 512];
+    write_thoralt_header(&mut bank, 0xC0FF_2079);
+    let src_disk = *b"OLDDISK";
+    write_thoralt_fib(&mut bank, 0x22, false, 0, &src_disk, &[2]);
+    write_thoralt_fib(&mut bank, 0x22 + 16, false, 0, &src_disk, &[9]);
+
+    let mut dst_label = [b' '; 12];
+    dst_label[..7].copy_from_slice(b"NEWDISK");
+    let mut map = PathRemap::new(1, dst_label);
+    map.insert_path(vec![2], vec![4]);
+
+    let report = remap_bank_paths(&mut bank, &map).expect("remap");
+    assert_eq!(report.patched, 1);
+    assert_eq!(report.unmatched, 1);
+
+    let (d0, disk0, p0) = read_thoralt_fib(&bank, 0x22, false);
+    assert_eq!(d0, 1);
+    assert_eq!(&disk0, b"NEWDISK");
+    assert_eq!(p0, vec![4]);
+
+    let (d1, disk1, p1) = read_thoralt_fib(&bank, 0x22 + 16, false);
+    assert_eq!(d1, 0);
+    assert_eq!(&disk1, b"OLDDISK");
+    assert_eq!(p1, vec![9]);
+}
+
+#[test]
+fn test_inspect_bank_resolves_slots_on_this_disk() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("piano.efe");
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Instrument.as_u8();
+    header[0x35] = 1;
+    header[0x37] = 1;
+    let mut f = File::create(&tone).unwrap();
+    f.write_all(&header).unwrap();
+    f.write_all(&[0u8; BLOCK_SIZE as usize]).unwrap();
+
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, b"OLDDISK", &[piano]);
+    let bank_path = td.path().join("bank.efe");
+    header[0x32] = FileType::Bank.as_u8();
+    let mut bank_file = File::create(&bank_path).unwrap();
+    bank_file.write_all(&header).unwrap();
+    bank_file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("KIT"), &bank_path).unwrap();
+    let bank = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+
+    let view = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(view.this_disk, "LIBRARY");
+    let track1 = &view.tracks[0];
+    assert_eq!(track1.label, "Track 1");
+    assert_eq!(track1.device, 0);
+    assert_eq!(track1.disk_name, "OLDDISK");
+    assert_eq!(track1.slots, vec![piano]);
+    assert_eq!(track1.resolved.as_deref(), Some("PIANO"));
+    assert!(view.tracks[1].slots.is_empty());
+    assert!(view.tracks[1].resolved.is_none());
+
+    let patched = retarget_bank_labels(&mut vol, DirId::ROOT, &[bank]).unwrap();
+    assert_eq!(patched, 1);
+    let fixed = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(fixed.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(fixed.tracks[0].slots, vec![piano]);
+    assert_eq!(fixed.tracks[0].resolved.as_deref(), Some("PIANO"));
+}
+
+#[test]
+fn test_move_file_into_new_folder_updates_bank_path() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("piano.efe");
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Instrument.as_u8();
+    header[0x35] = 1;
+    header[0x37] = 1;
+    let mut f = File::create(&tone).unwrap();
+    f.write_all(&header).unwrap();
+    f.write_all(&[0u8; BLOCK_SIZE as usize]).unwrap();
+
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, b"LIBRARY", &[piano]);
+    let bank_path = td.path().join("bank.efe");
+    header[0x32] = FileType::Bank.as_u8();
+    let mut bank_file = File::create(&bank_path).unwrap();
+    bank_file.write_all(&header).unwrap();
+    bank_file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("KIT"), &bank_path).unwrap();
+    let mut foreign = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut foreign, 0x0000_C034);
+    write_thoralt_fib(&mut foreign, 0x22, true, 4, b"OLDDISK", &[piano]);
+    let foreign_path = td.path().join("other.efe");
+    let mut foreign_file = File::create(&foreign_path).unwrap();
+    foreign_file.write_all(&header).unwrap();
+    foreign_file.write_all(&foreign).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("OTHER"), &foreign_path).unwrap();
+
+    let folder = vol.create_dir(DirId::ROOT, &EnsoniqName::new("KEYS")).unwrap();
+    let folder_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    let moved = move_disk_entries(&mut vol, DirId::ROOT, &[], &[piano], folder, &[folder_slot]).unwrap();
+    assert_eq!(moved, 1);
+    assert!(vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .all(|e| e.name.as_str() != "PIANO"));
+    let inside = vol.read_dir(folder).unwrap();
+    assert_eq!(inside.entries.len(), 1);
+    assert_eq!(inside.entries[0].name.as_str(), "PIANO");
+
+    let bank = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(view.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(view.tracks[0].slots, vec![folder_slot, inside.entries[0].index]);
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("KEYS / PIANO"));
+
+    let other = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "OTHER")
+        .unwrap()
+        .index;
+    let foreign = inspect_bank_paths(&vol, DirId::ROOT, other).unwrap();
+    assert_eq!(foreign.tracks[0].device, 4);
+    assert_eq!(foreign.tracks[0].disk_name, "OLDDISK");
+    assert_eq!(foreign.tracks[0].slots, vec![piano]);
+}
+
+fn tiny_instrument(path: &Path) {
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Instrument.as_u8();
+    header[0x35] = 1;
+    header[0x37] = 1;
+    let mut f = File::create(path).unwrap();
+    f.write_all(&header).unwrap();
+    f.write_all(&[0u8; BLOCK_SIZE as usize]).unwrap();
+}
+
+fn put_bank(vol: &mut Volume, name: &str, disk: &[u8; 7], slot: u8, dir: &Path) {
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, disk, &[slot]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = dir.join(format!("{name}.efe"));
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new(name), &path).unwrap();
+}
+
+#[test]
+fn test_sort_and_slot5_keep_bank_aimed_at_this_disk() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    for name in ["0PAD", "C", "B", "A"] {
+        vol.put_efe(DirId::ROOT, &EnsoniqName::new(name), &tone).unwrap();
+    }
+    let c_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "C")
+        .unwrap()
+        .index;
+    put_bank(&mut vol, "KIT", b"LIBRARY", c_slot, td.path());
+    sort_directory_by_name(&mut vol, DirId::ROOT, &[]).unwrap();
+    let bank = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("C"));
+
+    let a_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "A")
+        .unwrap()
+        .index;
+    assert_ne!(a_slot, 0);
+    place_root_slot5(&mut vol, a_slot).unwrap();
+    let view = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("C"));
+    let a_now = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "A")
+        .unwrap()
+        .index;
+    assert_eq!(a_now, 5);
+}
+
+#[test]
+fn test_retarget_banks_under_folder_keeps_slots() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let folder = vol.create_dir(DirId::ROOT, &EnsoniqName::new("BANKS")).unwrap();
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, b"OLDDISK", &[piano]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = td.path().join("nested.efe");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(folder, &EnsoniqName::new("NEST"), &path).unwrap();
+    let patched = retarget_banks_under(&mut vol, DirId::ROOT).unwrap();
+    assert_eq!(patched, 1);
+    let nest = vol.read_dir(folder).unwrap().entries.into_iter().next().unwrap();
+    let view = inspect_bank_paths(&vol, folder, nest.index).unwrap();
+    assert_eq!(view.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(view.tracks[0].slots, vec![piano]);
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("PIANO"));
+}
+
+#[test]
+fn test_reset_banks_in_folder_accepts_other_label_and_reroots() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let folder = vol.create_dir(DirId::ROOT, &EnsoniqName::new("KEYS")).unwrap();
+    let folder_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    vol.put_efe(folder, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(folder)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 4, b"OLDDISK", &[piano]);
+    write_thoralt_fib(&mut payload, 0x22 + 28, true, 4, b"OLDDISK", &[37]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = td.path().join("kit.efe");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(folder, &EnsoniqName::new("KIT"), &path).unwrap();
+
+    let report = reset_banks_in_folder(&mut vol, folder, &[folder_slot], false).unwrap();
+    assert_eq!(report.patched, 0);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.other_labels, vec!["OLDDISK".to_string()]);
+    let held = inspect_bank_paths(&vol, folder, {
+        vol.read_dir(folder)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.name.as_str() == "KIT")
+            .unwrap()
+            .index
+    })
+    .unwrap();
+    assert_eq!(held.tracks[0].disk_name, "OLDDISK");
+    assert_eq!(held.tracks[0].slots, vec![piano]);
+
+    let report = reset_banks_in_folder(&mut vol, folder, &[folder_slot], true).unwrap();
+    assert_eq!(report.patched, 1);
+    assert_eq!(report.skipped, 1);
+    let kit = vol
+        .read_dir(folder)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, folder, kit).unwrap();
+    assert_eq!(view.tracks[0].device, 0);
+    assert_eq!(view.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(view.tracks[0].slots, vec![folder_slot, piano]);
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("KEYS / PIANO"));
+    assert_eq!(view.tracks[1].disk_name, "OLDDISK");
+    assert_eq!(view.tracks[1].slots, vec![37]);
+
+    let root = reset_banks_in_folder(&mut vol, DirId::ROOT, &[], true).unwrap();
+    assert_eq!(root.patched, 1);
+    assert_eq!(root.skipped, 1);
+    let again = inspect_bank_paths(&vol, folder, kit).unwrap();
+    assert_eq!(again.tracks[0].disk_name, "LIBRARY");
+}
+
+#[test]
+fn test_inspect_stops_path_at_the_file() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let folder = vol.create_dir(DirId::ROOT, &EnsoniqName::new("KEYS")).unwrap();
+    let folder_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    vol.put_efe(folder, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(folder)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(
+        &mut payload,
+        0x22,
+        true,
+        0,
+        b"LIBRARY",
+        &[folder_slot, piano, 9, 1],
+    );
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = td.path().join("kit.efe");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("KIT"), &path).unwrap();
+    let bank = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, DirId::ROOT, bank).unwrap();
+    assert_eq!(view.tracks[0].slots, vec![folder_slot, piano]);
+    assert_eq!(view.tracks[0].resolved.as_deref(), Some("KEYS / PIANO"));
+}
+
+#[test]
+fn test_reset_replaces_old_root_slot_with_path_to_new_root() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let outer = vol.create_dir(DirId::ROOT, &EnsoniqName::new("OUTER")).unwrap();
+    let outer_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "OUTER")
+        .unwrap()
+        .index;
+    let keys = vol.create_dir(outer, &EnsoniqName::new("KEYS")).unwrap();
+    let keys_slot = vol
+        .read_dir(outer)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    vol.put_efe(keys, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    // Old path starts with KEYS's own slot. The folder now lives at OUTER → KEYS,
+    // so only OUTER's slot is prepended. The 9 is leftover after the file.
+    write_thoralt_fib(
+        &mut payload,
+        0x22,
+        true,
+        4,
+        b"OLDDISK",
+        &[keys_slot, piano, 9],
+    );
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = td.path().join("kit.efe");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(keys, &EnsoniqName::new("KIT"), &path).unwrap();
+
+    let report = reset_banks_in_folder(&mut vol, keys, &[outer_slot, keys_slot], true).unwrap();
+    assert_eq!(report.patched, 1);
+    let kit = vol
+        .read_dir(keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, keys, kit).unwrap();
+    assert_eq!(view.tracks[0].device, 0);
+    assert_eq!(view.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(view.tracks[0].slots, vec![outer_slot, keys_slot, piano]);
+    assert_eq!(
+        view.tracks[0].resolved.as_deref(),
+        Some("OUTER / KEYS / PIANO")
+    );
+}
+
+#[test]
+fn test_copy_into_folder_reroots_banks_that_name_the_source_disk() {
+    let td = tempfile::tempdir().unwrap();
+    let src_path = td.path().join("src.img");
+    let dst_path = td.path().join("dst.img");
+    format_asr_image(&src_path, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    format_asr_image(&dst_path, 256 * 1024, &EnsoniqName::new("STUDIO"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut src = Volume::open_rw(&src_path).unwrap();
+    src.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let keys = src.create_dir(DirId::ROOT, &EnsoniqName::new("KEYS")).unwrap();
+    let keys_slot = src
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    src.put_efe(keys, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = src
+        .read_dir(keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(
+        &mut payload,
+        0x22,
+        true,
+        0,
+        b"LIBRARY",
+        &[keys_slot, piano, 9],
+    );
+    write_thoralt_fib(&mut payload, 0x22 + 28, true, 4, b"OLDDISK", &[keys_slot, piano]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let bank_path = td.path().join("kit.efe");
+    let mut bank_file = File::create(&bank_path).unwrap();
+    bank_file.write_all(&header).unwrap();
+    bank_file.write_all(&payload).unwrap();
+    src.put_efe(keys, &EnsoniqName::new("KIT"), &bank_path).unwrap();
+
+    let mut dst = Volume::open_rw(&dst_path).unwrap();
+    dst.set_volume_identity(2, &EnsoniqName::new("STUDIO")).unwrap();
+    dst.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let outer = dst.create_dir(DirId::ROOT, &EnsoniqName::new("OUTER")).unwrap();
+    let outer_slot = dst
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "OUTER")
+        .unwrap()
+        .index;
+    copy_disk_entries(
+        &src,
+        DirId::ROOT,
+        &[keys_slot],
+        &mut dst,
+        outer,
+        &[],
+        &[outer_slot],
+        ensiq_core::FolderDepth {
+            current: 1,
+            max: 11,
+        },
+        CopyOpts::default(),
+    )
+    .unwrap();
+
+    let copied_keys = dst.open_dir(outer, &EnsoniqName::new("KEYS")).unwrap();
+    let keys_on_dst = dst
+        .read_dir(outer)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    let piano_on_dst = dst
+        .read_dir(copied_keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let kit = dst
+        .read_dir(copied_keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&dst, copied_keys, kit).unwrap();
+    assert_eq!(view.tracks[0].device, 2);
+    assert_eq!(view.tracks[0].disk_name, "STUDIO");
+    assert_eq!(view.tracks[0].slots, vec![outer_slot, keys_on_dst, piano_on_dst]);
+    assert_eq!(
+        view.tracks[0].resolved.as_deref(),
+        Some("OUTER / KEYS / PIANO")
+    );
+    assert_eq!(view.tracks[1].disk_name, "OLDDISK");
+    assert_eq!(view.tracks[1].slots, vec![keys_slot, piano]);
+}
+
+#[test]
+fn test_reset_includes_banks_nested_under_the_selected_root() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    let outer = vol.create_dir(DirId::ROOT, &EnsoniqName::new("OUTER")).unwrap();
+    let outer_slot = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "OUTER")
+        .unwrap()
+        .index;
+    let keys = vol.create_dir(outer, &EnsoniqName::new("KEYS")).unwrap();
+    let keys_slot = vol
+        .read_dir(outer)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KEYS")
+        .unwrap()
+        .index;
+    let sub = vol.create_dir(keys, &EnsoniqName::new("SUB")).unwrap();
+    vol.put_efe(keys, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(keys)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 4, b"OLDDISK", &[keys_slot, piano]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let path = td.path().join("kit.efe");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&payload).unwrap();
+    vol.put_efe(sub, &EnsoniqName::new("KIT"), &path).unwrap();
+
+    let report = reset_banks_in_folder(&mut vol, keys, &[outer_slot, keys_slot], true).unwrap();
+    assert_eq!(report.patched, 1);
+    let kit = vol
+        .read_dir(sub)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "KIT")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&vol, sub, kit).unwrap();
+    assert_eq!(view.tracks[0].disk_name, "LIBRARY");
+    assert_eq!(view.tracks[0].slots, vec![outer_slot, keys_slot, piano]);
+    assert_eq!(
+        view.tracks[0].resolved.as_deref(),
+        Some("OUTER / KEYS / PIANO")
+    );
 }

@@ -1,9 +1,9 @@
 //! Boot metadata, root slot #5, Zulu create/export.
 
 use ensiq_core::{
-    boot_advisories_for_slot5, create_zulu_hd_image, export_zulu_card, format_asr_image,
-    Advisory, CapacityClass, DirId, EnsoniqName, FileType, Force, Volume, ZuluCard,
-    ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
+    audit_zulu_images, create_zulu_hd_image, export_zulu_card,
+    format_asr_image, Advisory, CapacityClass, DirId, EnsoniqName, FileType, Force, Volume,
+    ZuluCard, ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
 };
 use std::fs;
 use std::io::Write;
@@ -277,10 +277,36 @@ fn test_create_zulu_hd_image_formats_hd4() {
     assert_eq!(report.capacity_class, CapacityClass::Recommended);
     let img = dir.path().join("HD4.img");
     assert!(img.is_file());
-    Volume::open(&img).expect("valid ensoniq volume");
+    let vol = Volume::open(&img).expect("valid ensoniq volume");
+    assert_eq!(vol.identity().expect("identity").device_id, 5);
     let card = ZuluCard::open(dir.path()).expect("card");
     assert_eq!(card.images().len(), 1);
     assert_eq!(card.images()[0].id, 4);
+}
+
+#[test]
+fn test_audit_flags_shared_label_and_wrong_device() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("zuluscsi.ini"), "[SCSI]\n").expect("ini");
+    let size = 256 * 1024;
+    let opts = ZuluCreateOptions {
+        format_image: true,
+        force: Force::NO,
+        label: EnsoniqName::new("LIBRARY"),
+        seed_default_dirs: false,
+    };
+    create_zulu_hd_image(dir.path(), 0, size, &opts).expect("hd0");
+    create_zulu_hd_image(dir.path(), 1, size, &opts).expect("hd1");
+    let mut vol = Volume::open_rw(&dir.path().join("HD1.img")).unwrap();
+    vol.set_volume_identity(0, &EnsoniqName::new("LIBRARY")).unwrap();
+    let card = ZuluCard::open(dir.path()).unwrap();
+    let notes = audit_zulu_images(card.images());
+    let hd0 = notes.iter().find(|n| n.scsi_id == 0).unwrap();
+    let hd1 = notes.iter().find(|n| n.scsi_id == 1).unwrap();
+    assert!(hd0.messages.iter().any(|m| m.contains("also on")));
+    assert!(hd0.messages.iter().all(|m| !m.contains("does not match")));
+    assert!(hd1.messages.iter().any(|m| m.contains("does not match")));
+    assert!(hd1.messages.iter().any(|m| m.contains("also on")));
 }
 
 #[test]

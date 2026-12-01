@@ -170,9 +170,11 @@ fn test_hfe_detect_no_writeback() {
         ImageKind::Hfe
     );
 
-    let err = open_ensoniq_source(&path).expect_err("hfe decode deferred");
-    assert!(matches!(err, AdapterError::HfeDecodeNotYet { .. }));
+    let before = fs::read(&path).expect("read");
+    let err = open_ensoniq_source(&path).expect_err("header-only hfe");
+    assert!(matches!(err, AdapterError::HfeInvalid(_)));
     assert_eq!(err.write_policy(), Some(SourceWritePolicy::ReadOnlySource));
+    assert_eq!(fs::read(&path).expect("unchanged"), before);
 }
 
 #[test]
@@ -204,10 +206,38 @@ fn test_raw_still_volume_open() {
 }
 
 #[test]
-fn test_translator_still_rejected() {
+fn test_translator_banner_opens_at_standard_payload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("floppy.img");
+    let mut image = minimal_raw_asr_volume_image();
+    let banner = b"mFormatted with Translator 7 Free";
+    image[..banner.len()].copy_from_slice(banner);
+    fs::write(&path, &image).expect("write");
+
+    assert_eq!(sniff_image(&path).expect("sniff").kind, ImageKind::TranslatorVirtual);
+    let src = open_ensoniq_source(&path).expect("translator payload");
+    let vol = src.into_volume().expect("volume");
+    vol.read_dir(ensiq_core::DirId::ROOT).expect("list");
+}
+
+#[test]
+fn test_translator_prefix_before_payload_is_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("wrapped.iso");
+    let mut file = b"mFormatted with Translator".to_vec();
+    file.resize(512, b' ');
+    file.extend(minimal_raw_asr_volume_image());
+    fs::write(&path, &file).expect("write");
+
+    let src = open_ensoniq_source(&path).expect("shifted translator");
+    src.into_volume().expect("volume").read_dir(ensiq_core::DirId::ROOT).expect("list");
+}
+
+#[test]
+fn test_translator_without_payload_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("floppy.img");
     fs::write(&path, b"mFormatted with Translator").expect("write");
-    let err = open_ensoniq_source(&path).expect_err("translator");
-    assert!(matches!(err, AdapterError::TranslatorNeedsAdapter));
+    let err = open_ensoniq_source(&path).expect_err("no payload");
+    assert!(matches!(err, AdapterError::TranslatorInvalid(_)));
 }

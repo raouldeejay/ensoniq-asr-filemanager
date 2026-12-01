@@ -5,10 +5,12 @@ mod giebler;
 mod gkh;
 mod hfe;
 mod iso;
+mod translator;
 
 pub use dmg::DmgAttachHelper;
 pub use giebler::GieblerDiskStore;
-pub use hfe::HfeDecodeHook;
+pub use hfe::{decode_hfe, HfeDecodeHook};
+pub(crate) use translator::payload_offset as translator_payload_offset;
 pub use iso::IsoSource;
 
 use crate::{Volume, VolumeError};
@@ -51,6 +53,8 @@ impl SingleFileSource {
 #[derive(Debug)]
 pub enum OpenSource {
     Volume(Volume),
+    /// Decoded floppy or other source that must not be written back.
+    ReadOnlyVolume(Volume),
     SingleFile(SingleFileSource),
     Iso(IsoSource),
 }
@@ -59,6 +63,7 @@ impl OpenSource {
     pub fn write_policy(&self) -> SourceWritePolicy {
         match self {
             OpenSource::Volume(_) => SourceWritePolicy::WritableRaw,
+            OpenSource::ReadOnlyVolume(_) => SourceWritePolicy::ReadOnlySource,
             OpenSource::SingleFile(_) => SourceWritePolicy::ReadOnlySource,
             OpenSource::Iso(_) => SourceWritePolicy::ReadOnlySource,
         }
@@ -66,7 +71,7 @@ impl OpenSource {
 
     pub fn into_volume(self) -> Result<Volume, AdapterError> {
         match self {
-            OpenSource::Volume(v) => Ok(v),
+            OpenSource::Volume(v) | OpenSource::ReadOnlyVolume(v) => Ok(v),
             _ => Err(AdapterError::NotAVolume),
         }
     }
@@ -82,6 +87,8 @@ pub enum AdapterError {
     Volume(#[from] VolumeError),
     #[error("Translator virtual image requires an adapter; use the raw payload offset")]
     TranslatorNeedsAdapter,
+    #[error("Translator image: {0}")]
+    TranslatorInvalid(String),
     #[error("opened source is not a disk volume (single-file or ISO)")]
     NotAVolume,
     #[error("Giebler disk image invalid: {0}")]
@@ -92,10 +99,8 @@ pub enum AdapterError {
         "DMG opening requires a platform attach helper (e.g. hdiutil on macOS); no write-back to DMG"
     )]
     DmgNeedsHelper { path: PathBuf },
-    #[error(
-        "HFE detected but decode is not implemented yet (read-only source; no write-back to HFE)"
-    )]
-    HfeDecodeNotYet { path: PathBuf },
+    #[error("HFE decode failed: {0}")]
+    HfeInvalid(String),
     #[error("unsupported or unrecognized Ensoniq source: {0}")]
     Unsupported(String),
 }
@@ -103,7 +108,7 @@ pub enum AdapterError {
 impl AdapterError {
     pub fn write_policy(&self) -> Option<SourceWritePolicy> {
         match self {
-            AdapterError::DmgNeedsHelper { .. } | AdapterError::HfeDecodeNotYet { .. } => {
+            AdapterError::DmgNeedsHelper { .. } | AdapterError::HfeInvalid(_) => {
                 Some(SourceWritePolicy::ReadOnlySource)
             }
             _ => None,
@@ -120,15 +125,19 @@ pub fn open_ensoniq_source(path: &Path) -> Result<OpenSource, AdapterError> {
         ImageKind::GieblerEde => Ok(OpenSource::Volume(giebler::open_disk_volume(path)?)),
         ImageKind::GieblerEfe => Ok(OpenSource::SingleFile(open_single_file(path)?)),
         ImageKind::Iso9660OrCd => Ok(iso::open(path)),
-        ImageKind::Hfe => {
-            hfe::open(path)?;
-            unreachable!()
-        }
+        ImageKind::Hfe => Ok(OpenSource::ReadOnlyVolume(hfe::open_readonly_volume(path)?)),
         ImageKind::Dmg => {
             dmg::open(path)?;
             unreachable!()
         }
-        ImageKind::TranslatorVirtual => Err(AdapterError::TranslatorNeedsAdapter),
+        ImageKind::TranslatorVirtual => {
+            let (vol, writable) = translator::open_volume(path)?;
+            if writable {
+                Ok(OpenSource::Volume(vol))
+            } else {
+                Ok(OpenSource::ReadOnlyVolume(vol))
+            }
+        },
         ImageKind::Unknown => Err(AdapterError::Unsupported(format!(
             "unknown image kind for {}",
             path.display()

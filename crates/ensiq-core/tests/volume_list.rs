@@ -1,6 +1,6 @@
 //! Open raw Ensoniq volume and list root directory.
 
-use ensiq_core::{DirId, FileType, Volume, VolumeError};
+use ensiq_core::{DirId, FileType, Volume};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -146,19 +146,15 @@ fn test_list_root_parses_populated_directory_entries() {
 }
 
 #[test]
-fn test_open_rejects_translator_header_without_adapter() {
+fn test_open_translator_banner_uses_standard_volume() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("translator.img");
     let mut data = b"mFormatted with Translator".to_vec();
     data.resize(BLOCK * 6, 0);
-    // Plant a fake ID past the text so a naive seek would still be wrong without adapter.
     data[BLOCK + 0x26] = b'I';
     data[BLOCK + 0x27] = b'D';
     fs::write(&path, &data).expect("write");
 
-    let err = Volume::open(&path).expect_err("translator must be rejected");
-    assert!(
-        matches!(err, VolumeError::TranslatorNeedsAdapter),
-        "expected TranslatorNeedsAdapter, got: {err}"
-    );
+    let vol = Volume::open(&path).expect("translator payload at offset 0");
+    vol.read_dir(DirId::ROOT).expect("list");
 }

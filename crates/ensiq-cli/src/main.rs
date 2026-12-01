@@ -463,7 +463,7 @@ fn run_vol(cli: &Cli, command: &VolCommands) -> Result<RunOutput, Box<dyn std::e
 fn run_open(cli: &Cli, path: &Path) -> Result<RunOutput, Box<dyn std::error::Error>> {
     let opened = open_ensoniq_source(path)?;
     let row = match &opened {
-        OpenSource::Volume(vol) => {
+        OpenSource::Volume(vol) | OpenSource::ReadOnlyVolume(vol) => {
             let listing = vol.read_dir(DirId::ROOT)?;
             OpenRow {
                 path: path.display().to_string(),
@@ -650,7 +650,7 @@ fn file_type_str(ft: FileType) -> &'static str {
         FileType::SysEx => "sysex",
         FileType::ParentLink => "parent",
         FileType::Macro => "macro",
-        FileType::Other(_) => "other",
+        FileType::Other(_) => ft.label(),
     }
 }
 

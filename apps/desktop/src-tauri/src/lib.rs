@@ -17,6 +17,18 @@ pub fn run() {
             commands::set_slot5,
             commands::open_source,
             commands::capacity_preview,
+            commands::host_ls,
+            commands::vol_import,
+            commands::vol_copy_many,
+            commands::vol_sort,
+            commands::vol_remove,
+            commands::vol_bank_map,
+            commands::vol_fix_bank_labels,
+            commands::vol_mkdir,
+            commands::vol_move,
+            commands::vol_identity,
+            commands::vol_set_identity,
+            commands::vol_reset_banks,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

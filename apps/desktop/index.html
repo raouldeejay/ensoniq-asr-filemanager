@@ -10,7 +10,6 @@
   <body>
     <header class="app-header">
       <h1>Ensiq</h1>
-      <p class="tagline">Dual-pane Ensoniq ASR / ZuluSCSI workspace</p>
     </header>
 
     <div class="panes">
@@ -18,7 +17,16 @@
         <div class="pane-toolbar">
           <strong>Source</strong>
           <button type="button" id="open-file-left">Open image…</button>
+          <button type="button" id="open-folder-left">Open folder…</button>
           <button type="button" id="open-card-left">Open Zulu card…</button>
+          <button type="button" id="sort-left">Sort by name</button>
+          <button type="button" id="remove-left">Remove</button>
+          <button type="button" id="bank-left">Bank paths</button>
+          <button type="button" id="fix-labels-left" title="Point every bank inside the selected folder at this disk. A path that starts with that folder's slot gets the folders above it written in front">Reset banks</button>
+          <button type="button" id="identity-left" title="Set this image's device byte and disk label">Set label</button>
+          <input id="folder-left" class="folder-name" type="text" maxlength="12" placeholder="Folder name" size="12" aria-label="Folder name" />
+          <button type="button" id="mkdir-left">New folder</button>
+          <button type="button" id="move-left">Move into folder</button>
           <select id="zulu-pick-left" hidden aria-label="Zulu images"></select>
           <button type="button" id="set-slot5-left" title="Move selected root entry to slot #5">
             Set root #5
@@ -27,74 +35,102 @@
         <div class="pane-path"></div>
         <div class="breadcrumbs" aria-label="Directory trail"></div>
         <div class="pane-meta"></div>
-        <table>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Name</th>
-              <th>Type</th>
-              <th>Blks</th>
-              <th>Badge</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+        <div class="listing">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Blocks</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </section>
 
       <section class="pane" id="pane-right">
         <div class="pane-toolbar">
           <strong>Destination</strong>
           <button type="button" id="open-file-right">Open image…</button>
+          <button type="button" id="open-folder-right">Open folder…</button>
           <button type="button" id="open-card-right">Open Zulu card…</button>
+          <button type="button" id="sort-right">Sort by name</button>
+          <button type="button" id="remove-right">Remove</button>
+          <button type="button" id="bank-right">Bank paths</button>
+          <button type="button" id="fix-labels-right" title="Point every bank inside the selected folder at this disk. A path that starts with that folder's slot gets the folders above it written in front">Reset banks</button>
+          <button type="button" id="identity-right" title="Set this image's device byte and disk label">Set label</button>
+          <input id="folder-right" class="folder-name" type="text" maxlength="12" placeholder="Folder name" size="12" aria-label="Folder name" />
+          <button type="button" id="mkdir-right">New folder</button>
+          <button type="button" id="move-right">Move into folder</button>
           <select id="zulu-pick-right" hidden aria-label="Zulu images"></select>
           <button type="button" id="set-slot5-right">Set root #5</button>
         </div>
         <div class="pane-path"></div>
         <div class="breadcrumbs" aria-label="Directory trail"></div>
         <div class="pane-meta"></div>
-        <table>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Name</th>
-              <th>Type</th>
-              <th>Blks</th>
-              <th>Badge</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+        <div class="listing">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Blocks</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </section>
     </div>
 
     <footer class="actions">
-      <label>
-        Copy as
-        <input id="copy-name" type="text" placeholder="(same name)" size="16" />
-      </label>
-      <label class="checkbox">
-        <input id="rewrite-banks" type="checkbox" checked />
-        Rewrite bank paths
-      </label>
-      <button type="button" id="copy-btn">Copy →</button>
+      <div class="action-group">
+        <label>
+          Copy as
+          <input id="copy-name" type="text" placeholder="Same name" size="16" />
+        </label>
+        <label class="checkbox">
+          <input id="rewrite-banks" type="checkbox" checked />
+          Rewrite bank paths
+        </label>
+        <button type="button" id="copy-btn">Copy to destination</button>
+      </div>
 
-      <span class="sep">|</span>
-      <label>
-        Size (GiB)
-        <input id="size-gib" type="number" min="0.1" step="0.1" value="2" />
-      </label>
-      <label class="checkbox">
-        <input id="force-large" type="checkbox" />
-        Force &gt;8 GiB
-      </label>
-      <div id="capacity-hint" class="capacity-hint"></div>
-      <button type="button" id="format-btn">Format new .img…</button>
-      <label>
-        HD id
-        <input id="hd-id" type="number" min="0" max="7" value="0" />
-      </label>
-      <button type="button" id="create-hd-btn">Create HD on card</button>
+      <div class="action-group">
+        <label>
+          Disk name
+          <input id="disk-name" type="text" maxlength="12" value="LIBRARY" size="12" />
+        </label>
+        <label>
+          Size (GiB)
+          <input id="size-gib" type="number" min="0.1" step="0.1" value="2" />
+        </label>
+        <label class="checkbox">
+          <input id="force-large" type="checkbox" />
+          Force above 8 GiB
+        </label>
+        <div id="capacity-hint" class="capacity-hint"></div>
+        <button type="button" id="format-btn">Format new image…</button>
+        <button type="button" id="install-os-btn" title="Copy an .efa or .efe onto the open drive, in root slot 0">
+          Install OS…
+        </button>
+      </div>
+
+      <div class="action-group">
+        <label>
+          HD id
+          <input id="hd-id" type="number" min="0" max="7" value="0" />
+        </label>
+        <button type="button" id="create-hd-btn">Create HD on card</button>
+      </div>
     </footer>
+
+    <section id="bank-map" class="bank-map" hidden></section>
 
     <div id="status-bar" role="status"></div>
   </body>

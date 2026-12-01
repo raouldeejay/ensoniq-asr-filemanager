@@ -105,6 +105,31 @@ impl FileType {
     pub fn is_listed(self) -> bool {
         !matches!(self, Self::Empty | Self::ParentLink)
     }
+
+    /// Short name for listings. A directory stays `dir` so callers can navigate on that word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::OperatingSystem => "os",
+            Self::Directory => "dir",
+            Self::Instrument => "instrument",
+            Self::Bank => "bank",
+            Self::Sequence => "sequence",
+            Self::Song => "song",
+            Self::SysEx => "sysex",
+            Self::ParentLink => "parent",
+            Self::Macro => "macro",
+            Self::Other(0x17) => "eps-16 bank",
+            Self::Other(0x18) | Self::Other(0x21) => "effect",
+            Self::Other(0x1A) => "eps-16 song",
+            Self::Other(0x1C) => "sequence",
+            Self::Other(0x1D) => "asr song",
+            Self::Other(0x1E) => "asr bank",
+            Self::Other(0x20) => "os",
+            Self::Other(0x22) => "macro",
+            Self::Other(_) => "other",
+        }
+    }
 }
 
 /// Root directory index Ensoniq uses for boot macro autoload / post-load focus.

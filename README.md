@@ -88,10 +88,10 @@ ASR boot metadata treats **slot 5** as the presentation entry. v1 prefers a **Ba
 | `.EDA` / `.EDE` | Giebler read (streaming) |
 | `.GKH` | Skip header → raw read |
 | `.ISO` | Browse when Ensoniq layout present |
-| `.HFE` | **Detect + read-only** source; no write-back |
+| `.HFE` | **Read-only** HxC `HXCPICFE` floppy (list and copy off); no write-back |
 | `.DMG` | **Detect + read-only** source (macOS attach helper); no write-back |
 
-**Deferred (not in this tree):** full HFE decode pipeline, DMG attach via `hdiutil`, production bank FIB offsets, OS RAM autoload on boot (`os_patch`).
+**Deferred (not in this tree):** DMG attach via `hdiutil`, OS RAM autoload on boot (`os_patch`). `HXCHFEV3` floppies are refused. Bank path rewrite follows Thoralt’s file info blocks (7-character disk name, directory indices). A real ASR-10 bank from a mounted disk image has not been checked in CI; the HD images under iCloud are still dataless.
 
 ## External oracles (not vendored)
 

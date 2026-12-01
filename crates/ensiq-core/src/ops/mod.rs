@@ -3,12 +3,26 @@
 mod bank_path;
 mod copy;
 mod os_root;
+mod transfer;
 mod zulu_create;
 
 pub use bank_path::{
-    build_cross_volume_path_remap, remap_bank_paths, BankPathError, PathRemap, RemapReport,
-    BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC, BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
+    build_cross_volume_path_remap, inspect_bank_paths, remap_bank_paths, reset_banks_in_folder,
+    retarget_bank_labels, retarget_banks_under, BankResetReport,
+    BankInspection, BankPathError,
+    BankTrack, PathRemap, RemapReport, BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC,
+    BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
 };
 pub use copy::{copy_entry, CopyError, CopyOpts};
+pub use transfer::{
+    catalog_name, copy_disk_entries, import_host_path, move_disk_entries, place_root_slot5,
+    remove_disk_entries, sort_directory_by_name,
+    unique_catalog_name,
+    FolderDepth,
+    TransferNote, TransferReport, ASR_MAX_FOLDER_DEPTH, EPS_MAX_FOLDER_DEPTH,
+};
 pub use os_root::{install_os_on_root, patch_os_block_on_file, OsInstallError};
-pub use zulu_create::{create_zulu_hd_image, export_zulu_card, ZuluCreateError, ZuluCreateOptions};
+pub use zulu_create::{
+    audit_zulu_images, create_zulu_hd_image, export_zulu_card, ZuluCreateError, ZuluCreateOptions,
+    ZuluIdentityNote,
+};

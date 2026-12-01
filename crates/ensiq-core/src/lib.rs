@@ -8,7 +8,8 @@ mod storage;
 mod zulu;
 
 pub use adapters::{
-    open_ensoniq_source, AdapterError, DmgAttachHelper, GieblerDiskStore, HfeDecodeHook, IsoSource,
+    decode_hfe, open_ensoniq_source, AdapterError, DmgAttachHelper, GieblerDiskStore, HfeDecodeHook,
+    IsoSource,
     OpenSource, SingleFileSource, SourceWritePolicy,
 };
 pub use fs::{
@@ -16,15 +17,23 @@ pub use fs::{
     format_asr_image_with_available, Advisory,
     AvailableSpace, BootMeta, CapacityClass, CapacityPolicyError, DirEntry, DirId, DirListing,
     EnsoniqName, FileType, Force, FormatError, FormatReport, PresentationRole, PresentationSlot,
-    Volume, VolumeError, VolumeIdentity, BLOCK_SIZE, DEFAULT_FORMAT_SIZE_BYTES, DIR_MAX_ENTRIES,
+    Volume, VolumeError, VolumeIdentity, BLOCK_SIZE, DEFAULT_FORMAT_SIZE_BYTES, DIR_ENTRY_LEN,
+    DIR_MAX_ENTRIES,
     ROOT_PRESENTATION_SLOT,
 };
 pub use ops::{
     copy_entry, create_zulu_hd_image, export_zulu_card, install_os_on_root, patch_os_block_on_file,
-    build_cross_volume_path_remap, remap_bank_paths, BankPathError, CopyError, CopyOpts,
-    OsInstallError, PathRemap, RemapReport,
-    ZuluCreateError, ZuluCreateOptions, BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC,
-    BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,
+    build_cross_volume_path_remap, inspect_bank_paths, remap_bank_paths, reset_banks_in_folder,
+    retarget_bank_labels, retarget_banks_under, audit_zulu_images, place_root_slot5,
+    BankResetReport,
+    catalog_name, copy_disk_entries, BankInspection, BankTrack,
+    import_host_path, move_disk_entries, remove_disk_entries, sort_directory_by_name,
+    unique_catalog_name,
+    BankPathError, CopyError,
+    FolderDepth,
+    CopyOpts, OsInstallError, PathRemap, RemapReport, TransferNote, TransferReport,
+    ZuluCreateError, ZuluCreateOptions, ZuluIdentityNote, ASR_MAX_FOLDER_DEPTH, BANK_PATH_RECORD_LEN,
+    BANK_PATH_RECORD_MAGIC, BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE, EPS_MAX_FOLDER_DEPTH,
 };
 pub use image_kind::{sniff_image, ImageKind, ImageSniffError, SniffResult};
 pub use storage::{StorageError, StorageRoot};

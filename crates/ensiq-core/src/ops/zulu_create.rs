@@ -49,6 +49,8 @@ pub fn create_zulu_hd_image(
     let img_path = card_dir.join(format!("HD{id}.img"));
     let report = if opts.format_image {
         let rep = format_asr_image(&img_path, size_bytes, &opts.label, opts.force)?;
+        let mut vol = Volume::open_rw(&img_path)?;
+        vol.set_volume_identity(id.saturating_add(1), &opts.label)?;
         if opts.seed_default_dirs {
             seed_default_library_dirs(&img_path)?;
         }
@@ -64,6 +66,90 @@ pub fn create_zulu_hd_image(
         FormatReport { capacity_class: class }
     };
     Ok(report)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZuluIdentityNote {
+    pub scsi_id: u8,
+    pub path: String,
+    pub device_id: Option<u8>,
+    pub label7: Option<String>,
+    pub expected_device: u8,
+    pub messages: Vec<String>,
+}
+
+/// Device byte and 7-character label for every image on a card.
+/// A hard-disk or CD image named with SCSI id `n` should use bank device `n + 1`.
+pub fn audit_zulu_images(images: &[crate::ZuluImage]) -> Vec<ZuluIdentityNote> {
+    let mut notes = Vec::new();
+    for image in images {
+        let expected = image.id.saturating_add(1);
+        let opened = Volume::open(&image.path).ok();
+        let (device_id, label7) = match &opened {
+            Some(vol) => match vol.identity() {
+                Ok(id) => {
+                    let text = String::from_utf8_lossy(&id.volume_label[..7])
+                        .trim_end_matches([' ', '\0'])
+                        .to_string();
+                    (Some(id.device_id), Some(text))
+                }
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        let mut messages = Vec::new();
+        if opened.is_none() {
+            messages.push("could not read an Ensoniq volume".into());
+        }
+        if image.id == 3 {
+            messages.push("SCSI id 3 is the sampler itself".into());
+        } else if image.id > 7 {
+            messages.push(format!(
+                "SCSI id {} does not fit in a bank device byte",
+                image.id
+            ));
+        } else if device_id.is_some_and(|device| device != expected) {
+            messages.push(format!(
+                "device {} does not match SCSI id {} (expected {})",
+                device_id.unwrap_or(0),
+                image.id,
+                expected
+            ));
+        }
+        if label7.as_deref().is_some_and(str::is_empty) {
+            messages.push("disk label is blank".into());
+        }
+        notes.push(ZuluIdentityNote {
+            scsi_id: image.id,
+            path: image.path.display().to_string(),
+            device_id,
+            label7,
+            expected_device: expected,
+            messages,
+        });
+    }
+    let mut by_label: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for note in &notes {
+        if let Some(label) = note.label7.as_ref().filter(|s| !s.is_empty()) {
+            by_label.entry(label.clone()).or_default().push(note.scsi_id);
+        }
+    }
+    for note in &mut notes {
+        let Some(label) = note.label7.clone().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let ids = by_label.get(&label).cloned().unwrap_or_default();
+        if ids.len() > 1 {
+            let others: Vec<String> = ids
+                .iter()
+                .filter(|id| **id != note.scsi_id)
+                .map(|id| format!("HD{id}"))
+                .collect();
+            note.messages
+                .push(format!("label {label} is also on {}", others.join(", ")));
+        }
+    }
+    notes
 }
 
 fn seed_default_library_dirs(img_path: &Path) -> Result<(), ZuluCreateError> {

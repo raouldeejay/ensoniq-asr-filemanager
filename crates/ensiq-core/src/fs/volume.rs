@@ -83,7 +83,9 @@ impl Volume {
     pub fn open_rw(path: &Path) -> Result<Self, VolumeError> {
         let sniff = sniff_image(path)?;
         if sniff.kind == ImageKind::TranslatorVirtual {
-            return Err(VolumeError::TranslatorNeedsAdapter);
+            let base = crate::adapters::translator_payload_offset(path)
+                .map_err(|_| VolumeError::TranslatorNeedsAdapter)?;
+            return Self::open_at_byte_offset_mode(path, base, true);
         }
 
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -102,7 +104,9 @@ impl Volume {
     pub fn open(path: &Path) -> Result<Self, VolumeError> {
         let sniff = sniff_image(path)?;
         if sniff.kind == ImageKind::TranslatorVirtual {
-            return Err(VolumeError::TranslatorNeedsAdapter);
+            let base = crate::adapters::translator_payload_offset(path)
+                .map_err(|_| VolumeError::TranslatorNeedsAdapter)?;
+            return Self::open_at_byte_offset_mode(path, base, false);
         }
 
         let mut file = File::open(path)?;
@@ -118,7 +122,19 @@ impl Volume {
     }
 
     pub(crate) fn open_at_byte_offset(path: &Path, base: u64) -> Result<Self, VolumeError> {
-        let mut file = File::open(path)?;
+        Self::open_at_byte_offset_mode(path, base, false)
+    }
+
+    pub(crate) fn open_at_byte_offset_rw(path: &Path, base: u64) -> Result<Self, VolumeError> {
+        Self::open_at_byte_offset_mode(path, base, true)
+    }
+
+    fn open_at_byte_offset_mode(path: &Path, base: u64, writable: bool) -> Result<Self, VolumeError> {
+        let mut file = if writable {
+            OpenOptions::new().read(true).write(true).open(path)?
+        } else {
+            File::open(path)?
+        };
         let len = file.metadata()?.len();
         let logical_len = len.saturating_sub(base);
         validate_device_id_at(&mut file, len, base)?;
@@ -236,12 +252,16 @@ impl Volume {
         let mut b1 = [0u8; BLOCK_SIZE as usize];
         self.read_block_into(DEVICE_ID_BLOCK, &mut b1)?;
         b1[29] = device_id;
+        // Seven characters sit in front of the "ID" marker at bytes 38–39.
+        // Writing past that marker makes the image unreadable.
         let name_bytes = label.as_str().as_bytes();
-        let n = name_bytes.len().min(12);
+        let n = name_bytes.len().min(7);
         b1[31..31 + n].copy_from_slice(&name_bytes[..n]);
-        for b in &mut b1[31 + n..43] {
+        for b in &mut b1[31 + n..38] {
             *b = b' ';
         }
+        b1[0x26] = b'I';
+        b1[0x27] = b'D';
         self.write_block_into(DEVICE_ID_BLOCK, &b1)
     }
 
@@ -521,6 +541,16 @@ impl Volume {
         block_buf[in_block + 1] = ((value >> 8) & 0xFF) as u8;
         block_buf[in_block + 2] = (value & 0xFF) as u8;
         self.write_block_into(block_index, &block_buf)
+    }
+
+    pub(crate) fn free_block_run(&mut self, start: u32, count: u32) -> Result<(), VolumeError> {
+        if count == 0 {
+            return Ok(());
+        }
+        for offset in 0..count {
+            self.write_fat_entry(start + offset, 0)?;
+        }
+        self.adjust_free_blocks(count as i32)
     }
 
     pub(crate) fn allocate_contiguous(&mut self, need: u32) -> Result<u32, VolumeError> {
