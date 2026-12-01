@@ -22,7 +22,7 @@ pub use fs::{
     ROOT_PRESENTATION_SLOT,
 };
 pub use ops::{
-    copy_entry, create_zulu_hd_image, export_zulu_card, install_os_on_root, patch_os_block_on_file,
+    copy_entry, create_zulu_card, create_zulu_card_at, create_zulu_hd_image, export_zulu_card, install_os_on_root, patch_os_block_on_file,
     build_cross_volume_path_remap, inspect_bank_paths, remap_bank_paths, reset_banks_in_folder,
     retarget_bank_labels, retarget_banks_under, audit_zulu_images, place_root_slot5,
     BankResetReport,

@@ -132,10 +132,24 @@ export const api = {
     invoke<{ path: string; capacity_class: string }>("zulu_create_hd", {
       cardDir,
       id,
-      size: size,
+      size,
       label,
       allocateOnly: null,
       seedDirs: true,
+      force,
+    }),
+  zuluCreateCard: (
+    cardDir: string,
+    id: number,
+    size: number,
+    force: boolean,
+    label: string,
+  ) =>
+    invoke<{ path: string; image: string; capacity_class: string }>("zulu_create_card", {
+      cardDir,
+      id,
+      size,
+      label,
       force,
     }),
   volFormat: (path: string, size: number, force: boolean, label: string) =>

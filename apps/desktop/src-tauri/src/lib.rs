@@ -8,6 +8,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::zulu_list,
             commands::zulu_create_hd,
+            commands::zulu_create_card,
             commands::zulu_export,
             commands::vol_ls,
             commands::vol_cp,

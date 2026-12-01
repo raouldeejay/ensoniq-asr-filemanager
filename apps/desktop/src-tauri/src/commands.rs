@@ -1,7 +1,7 @@
 //! Tauri command surface — mirrors `ensiq` CLI JSON shapes.
 
 use ensiq_core::{
-    build_cross_volume_path_remap, copy_disk_entries, copy_entry, create_zulu_hd_image,
+    build_cross_volume_path_remap, copy_disk_entries, copy_entry, create_zulu_card_at, create_zulu_hd_image,
     export_zulu_card, format_asr_image, import_host_path, inspect_bank_paths, install_os_on_root,
     move_disk_entries, place_root_slot5, remove_disk_entries, reset_banks_in_folder,
     retarget_bank_labels, audit_zulu_images,
@@ -92,6 +92,38 @@ pub fn zulu_create_hd(
             .join(format!("HD{id}.img"))
             .display()
             .to_string(),
+        capacity_class: capacity_class_str(report.capacity_class).to_string(),
+    })
+}
+
+#[derive(Serialize)]
+pub struct CreateCardRow {
+    pub path: String,
+    pub image: String,
+    pub capacity_class: String,
+}
+
+#[tauri::command]
+pub fn zulu_create_card(
+    card_dir: String,
+    id: u8,
+    size: Option<u64>,
+    label: Option<String>,
+    force: Option<bool>,
+) -> Result<CreateCardRow, String> {
+    let size = size.unwrap_or(DEFAULT_FORMAT_SIZE_BYTES);
+    let label = label.unwrap_or_else(|| "LIBRARY".into());
+    let opts = ZuluCreateOptions {
+        format_image: true,
+        force: Force(force.unwrap_or(false)),
+        label: EnsoniqName::new(&label),
+        seed_default_dirs: false,
+    };
+    let (card, report) = create_zulu_card_at(Path::new(&card_dir), id, size, &opts)
+        .map_err(|e| e.to_string())?;
+    Ok(CreateCardRow {
+        path: card.display().to_string(),
+        image: card.join(format!("HD{id}.img")).display().to_string(),
         capacity_class: capacity_class_str(report.capacity_class).to_string(),
     })
 }

@@ -31,6 +31,10 @@ pub enum ZuluCreateError {
     NotADirectory(PathBuf),
     #[error("export destination already exists and is not empty: {0}")]
     DestNotEmpty(PathBuf),
+    #[error("HD image already exists: {0}")]
+    ImageExists(PathBuf),
+    #[error("card folder name cannot be empty or contain a path")]
+    BadFolderName,
 }
 
 pub fn create_zulu_hd_image(
@@ -66,6 +70,51 @@ pub fn create_zulu_hd_image(
         FormatReport { capacity_class: class }
     };
     Ok(report)
+}
+
+/// Create a ZuluSCSI card folder, `zuluscsi.ini`, and one formatted HD image.
+pub fn create_zulu_card(
+    parent: &Path,
+    folder_name: &str,
+    id: u8,
+    size_bytes: u64,
+    opts: &ZuluCreateOptions,
+) -> Result<(PathBuf, FormatReport), ZuluCreateError> {
+    if folder_name.is_empty()
+        || folder_name == "."
+        || folder_name == ".."
+        || folder_name.contains('/')
+        || folder_name.contains('\\')
+    {
+        return Err(ZuluCreateError::BadFolderName);
+    }
+    if !parent.is_dir() {
+        return Err(ZuluCreateError::NotADirectory(parent.to_path_buf()));
+    }
+    create_zulu_card_at(&parent.join(folder_name), id, size_bytes, opts)
+}
+
+/// Write `zuluscsi.ini` and one formatted HD image into a folder the user already chose.
+pub fn create_zulu_card_at(
+    card: &Path,
+    id: u8,
+    size_bytes: u64,
+    opts: &ZuluCreateOptions,
+) -> Result<(PathBuf, FormatReport), ZuluCreateError> {
+    if card.exists() && !card.is_dir() {
+        return Err(ZuluCreateError::NotADirectory(card.to_path_buf()));
+    }
+    fs::create_dir_all(card)?;
+    let ini = card.join(ZULU_INI);
+    if !ini.is_file() {
+        fs::write(&ini, "[SCSI]\n")?;
+    }
+    let img = card.join(format!("HD{id}.img"));
+    if img.exists() {
+        return Err(ZuluCreateError::ImageExists(img));
+    }
+    let report = create_zulu_hd_image(card, id, size_bytes, opts)?;
+    Ok((card.to_path_buf(), report))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

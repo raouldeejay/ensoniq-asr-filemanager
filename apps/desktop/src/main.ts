@@ -340,7 +340,14 @@ async function openZuluCard(pane: PaneId) {
   const cardDir = await pickFile("Open ZuluSCSI card folder", true);
   if (!cardDir) return;
   try {
-    const images = await api.zuluList(cardDir);
+    await loadZuluCard(pane, cardDir);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+async function loadZuluCard(pane: PaneId, cardDir: string) {
+  const images = await api.zuluList(cardDir);
     state[pane].cardDir = cardDir;
     state[pane].hostPath = null;
     state[pane].hostRoot = null;
@@ -370,9 +377,6 @@ async function openZuluCard(pane: PaneId) {
         : `Zulu card ${cardDir}: ${images.length} image(s). Device bytes match their SCSI ids.`,
       problems.length > 0,
     );
-  } catch (e) {
-    setStatus(String(e), true);
-  }
 }
 
 async function onZuluPickChange(pane: PaneId) {
@@ -788,7 +792,7 @@ async function installOsOnOpenDrive() {
 async function createHdOnCard() {
   const pane = state.left.cardDir ? "left" : state.right.cardDir ? "right" : null;
   if (!pane) {
-    setStatus("Open a Zulu card folder on a pane first.", true);
+    setStatus("Open a Zulu card, or use New Zulu card to make one.", true);
     return;
   }
   const cardDir = state[pane].cardDir!;
@@ -798,8 +802,25 @@ async function createHdOnCard() {
   const force = el<HTMLInputElement>("#force-large").checked;
   try {
     const row = await api.zuluCreateHd(cardDir, id, sizeBytes, force, diskLabel());
+    await loadZuluCard(pane, cardDir);
     setStatus(`Created ${row.path} (${row.capacity_class})`);
-    await openZuluCard(pane);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+async function createZuluCard() {
+  const cardDir = await pickFile("Folder or drive for the new Zulu card", true);
+  if (!cardDir) return;
+  const id = Number(el<HTMLInputElement>("#hd-id").value);
+  const gib = Number(el<HTMLInputElement>("#size-gib").value) || 2;
+  const sizeBytes = Math.floor(gib * 1024 * 1024 * 1024);
+  const force = el<HTMLInputElement>("#force-large").checked;
+  setStatus(`Creating a Zulu card in ${cardDir}…`);
+  try {
+    const row = await api.zuluCreateCard(cardDir, id, sizeBytes, force, diskLabel());
+    await loadZuluCard("right", row.path);
+    setStatus(`Created Zulu card ${row.path} with ${row.image} (${row.capacity_class})`);
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -827,6 +848,7 @@ window.addEventListener("DOMContentLoaded", () => {
   el("#format-btn").addEventListener("click", () => formatDest());
   el("#install-os-btn").addEventListener("click", () => installOsOnOpenDrive());
   el("#create-hd-btn").addEventListener("click", () => createHdOnCard());
+  el("#create-card-btn").addEventListener("click", () => createZuluCard());
   el("#size-gib").addEventListener("input", () => previewCapacity());
   previewCapacity();
   renderPane("left");

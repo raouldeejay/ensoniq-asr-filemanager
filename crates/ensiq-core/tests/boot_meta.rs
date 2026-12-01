@@ -285,6 +285,48 @@ fn test_create_zulu_hd_image_formats_hd4() {
 }
 
 #[test]
+fn test_create_zulu_card_writes_ini_and_formatted_hd() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let size = 512 * 1024;
+    let opts = ZuluCreateOptions {
+        format_image: true,
+        force: Force::NO,
+        label: EnsoniqName::new("LIBRARY"),
+        seed_default_dirs: false,
+    };
+    let (card, _) = ensiq_core::create_zulu_card(parent.path(), "CARD", 0, size, &opts).expect("card");
+    assert!(card.join("zuluscsi.ini").is_file());
+    let img = card.join("HD0.img");
+    assert!(img.is_file());
+    let vol = Volume::open(&img).expect("volume");
+    let id = vol.identity().expect("identity");
+    assert_eq!(id.device_id, 1);
+    let label = String::from_utf8_lossy(&id.volume_label[..7]);
+    assert_eq!(label.trim_end(), "LIBRARY");
+    let again = ensiq_core::create_zulu_card(parent.path(), "CARD", 0, size, &opts);
+    assert!(again.is_err());
+}
+
+#[test]
+fn test_create_zulu_card_at_uses_the_chosen_directory() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let card = parent.path().join("SD");
+    fs::create_dir(&card).expect("dir");
+    let size = 512 * 1024;
+    let opts = ZuluCreateOptions {
+        format_image: true,
+        force: Force::NO,
+        label: EnsoniqName::new("LIBRARY"),
+        seed_default_dirs: false,
+    };
+    let (path, _) = ensiq_core::create_zulu_card_at(&card, 0, size, &opts).expect("card");
+    assert_eq!(path, card);
+    assert!(card.join("zuluscsi.ini").is_file());
+    let vol = Volume::open(&card.join("HD0.img")).expect("volume");
+    assert_eq!(vol.identity().expect("identity").device_id, 1);
+}
+
+#[test]
 fn test_audit_flags_shared_label_and_wrong_device() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("zuluscsi.ini"), "[SCSI]\n").expect("ini");

@@ -33,4 +33,4 @@ Announce briefly: `Using [skill] to [purpose]`.
 - Commit only when the user asks (except when executing an approved SDD plan that includes commit steps — then commit per task).
 - Prefer small, reviewable changes.
 - UI that looks wired must work, or be labeled stub/disabled.
-- Work from `~/Developer/ensoniq-asr-filemanager` (local disk); iCloud copy is backup only.
+- This directory is the working tree. `target/` and `node_modules` stay gitignored.

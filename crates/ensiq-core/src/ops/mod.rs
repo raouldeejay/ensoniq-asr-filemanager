@@ -23,6 +23,6 @@ pub use transfer::{
 };
 pub use os_root::{install_os_on_root, patch_os_block_on_file, OsInstallError};
 pub use zulu_create::{
-    audit_zulu_images, create_zulu_hd_image, export_zulu_card, ZuluCreateError, ZuluCreateOptions,
+    audit_zulu_images, create_zulu_card, create_zulu_card_at, create_zulu_hd_image, export_zulu_card, ZuluCreateError, ZuluCreateOptions,
     ZuluIdentityNote,
 };
