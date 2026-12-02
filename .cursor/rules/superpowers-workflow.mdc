@@ -1,0 +1,16 @@
+---
+description: Require Superpowers + engineering + frontend skills for this repo
+alwaysApply: true
+---
+
+# Superpowers + engineering + frontend skills
+
+Before exploring code or implementing a non-trivial task:
+
+1. Consider which skill under `.cursor/skills/superpowers/`, `.cursor/skills/software-engineering/`, or `.cursor/skills/frontend-design/` applies.
+2. **Read that skill’s `SKILL.md`** and follow it (do not rely on memory). Read only the matching skill(s), not the whole folder; if you already read it earlier in this chat, don't re-read it.
+3. Creative work → brainstorming first. Bugs → systematic-debugging first. Claiming done → verification-before-completion. UI/visual work → frontend-design after the design brief is clear.
+
+**Skip the skills** for trivial requests: questions/explanations, typo or copy fixes, renames, single-line changes, formatting.
+
+Also follow root `AGENTS.md`.
