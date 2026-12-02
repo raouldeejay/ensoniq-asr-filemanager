@@ -2,8 +2,9 @@
 
 use ensiq_core::{
     build_cross_volume_path_remap, copy_disk_entries, copy_entry, format_asr_image, inspect_bank_paths,
-    move_disk_entries, place_root_slot5, remap_bank_paths, reset_banks_in_folder,
-    retarget_bank_labels, retarget_banks_under, sort_directory_by_name, CopyError, CopyOpts, DirId,
+    apply_slot_replacements, move_disk_entries, place_root_slot5, remap_bank_paths, reorder_entry,
+    reset_banks_in_folder,
+    retarget_bank_labels, retarget_banks_from_label, retarget_banks_under, sort_directory_by_name, CopyError, CopyOpts, DirId,
     EnsoniqName,
     FileType, Force, PathRemap, RemapReport, Volume, BLOCK_SIZE,
 };
@@ -550,6 +551,65 @@ fn test_inspect_bank_resolves_slots_on_this_disk() {
     assert_eq!(fixed.tracks[0].disk_name, "LIBRARY");
     assert_eq!(fixed.tracks[0].slots, vec![piano]);
     assert_eq!(fixed.tracks[0].resolved.as_deref(), Some("PIANO"));
+}
+
+#[test]
+fn test_retarget_banks_from_label_updates_matching_name_only() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("piano.efe");
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Instrument.as_u8();
+    header[0x35] = 1;
+    header[0x37] = 1;
+    let mut f = File::create(&tone).unwrap();
+    f.write_all(&header).unwrap();
+    f.write_all(&[0u8; BLOCK_SIZE as usize]).unwrap();
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    let piano = vol
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "PIANO")
+        .unwrap()
+        .index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, b"LIBRARY", &[piano]);
+    header[0x32] = FileType::Bank.as_u8();
+    let bank_path = td.path().join("bank.efe");
+    let mut bank_file = File::create(&bank_path).unwrap();
+    bank_file.write_all(&header).unwrap();
+    bank_file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("KIT"), &bank_path).unwrap();
+    let mut foreign = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut foreign, 0x0000_C034);
+    write_thoralt_fib(&mut foreign, 0x22, true, 4, b"OLDDISK", &[piano]);
+    let foreign_path = td.path().join("other.efe");
+    let mut foreign_file = File::create(&foreign_path).unwrap();
+    foreign_file.write_all(&header).unwrap();
+    foreign_file.write_all(&foreign).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("OTHER"), &foreign_path).unwrap();
+    vol.set_volume_identity(5, &EnsoniqName::new("STUDIO")).unwrap();
+    let patched = retarget_banks_from_label(&mut vol, "LIBRARY").unwrap();
+    assert_eq!(patched, 1);
+    let kit = vol.read_dir(DirId::ROOT).unwrap().entries.iter().find(|e| e.name.as_str() == "KIT").unwrap().index;
+    let fixed = inspect_bank_paths(&vol, DirId::ROOT, kit).unwrap();
+    assert_eq!(fixed.tracks[0].device, 5);
+    assert_eq!(fixed.tracks[0].disk_name, "STUDIO");
+    let other = vol.read_dir(DirId::ROOT).unwrap().entries.iter().find(|e| e.name.as_str() == "OTHER").unwrap().index;
+    let left = inspect_bank_paths(&vol, DirId::ROOT, other).unwrap();
+    assert_eq!(left.tracks[0].device, 4);
+    assert_eq!(left.tracks[0].disk_name, "OLDDISK");
 }
 
 #[test]
@@ -1199,4 +1259,49 @@ fn test_reset_includes_banks_nested_under_the_selected_root() {
         view.tracks[0].resolved.as_deref(),
         Some("OUTER / KEYS / PIANO")
     );
+}
+
+#[test]
+fn test_reorder_entry_moves_a_file_and_leaves_banks_until_applied() {
+    let td = tempfile::tempdir().unwrap();
+    let img = td.path().join("lib.img");
+    format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+    let mut vol = Volume::open_rw(&img).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("PIANO"), &tone).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("DRUM"), &tone).unwrap();
+    let listing = vol.read_dir(DirId::ROOT).unwrap();
+    let piano = listing.entries.iter().find(|e| e.name.as_str() == "PIANO").unwrap().index;
+    let drum = listing.entries.iter().find(|e| e.name.as_str() == "DRUM").unwrap().index;
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 0, b"LIBRARY", &[piano]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Bank.as_u8();
+    let bank_path = td.path().join("kit.efe");
+    let mut bank_file = File::create(&bank_path).unwrap();
+    bank_file.write_all(&header).unwrap();
+    bank_file.write_all(&payload).unwrap();
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("KIT"), &bank_path).unwrap();
+
+    let moves = reorder_entry(&mut vol, DirId::ROOT, &[], drum, piano).unwrap();
+    let after = vol.read_dir(DirId::ROOT).unwrap();
+    let piano_now = after.entries.iter().find(|e| e.name.as_str() == "PIANO").unwrap().index;
+    assert!(piano_now > piano);
+    let kit = after.entries.iter().find(|e| e.name.as_str() == "KIT").unwrap().index;
+    let stale = inspect_bank_paths(&vol, DirId::ROOT, kit).unwrap();
+    assert_eq!(stale.tracks[0].slots, vec![piano]);
+
+    let patched = apply_slot_replacements(&mut vol, &moves).unwrap();
+    assert_eq!(patched, 1);
+    let fixed = inspect_bank_paths(&vol, DirId::ROOT, kit).unwrap();
+    assert_eq!(fixed.tracks[0].slots, vec![piano_now]);
+    assert_eq!(fixed.tracks[0].disk_name, "LIBRARY");
 }

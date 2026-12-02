@@ -327,6 +327,54 @@ fn test_create_zulu_card_at_uses_the_chosen_directory() {
 }
 
 #[test]
+fn test_disk_facts_report_size_and_free_blocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img = dir.path().join("lib.img");
+    let size = 256 * 1024;
+    format_asr_image(&img, size, &EnsoniqName::new("LIBRARY"), Force::NO).expect("fmt");
+    let vol = Volume::open(&img).expect("open");
+    let facts = vol.disk_facts().expect("facts");
+    assert_eq!(facts.size_bytes, size);
+    assert_eq!(facts.total_blocks, 512);
+    assert_eq!(facts.free_blocks, 512 - 9);
+}
+
+#[test]
+fn test_place_asr_image_sets_scsi_id_label_and_card_ini() {
+    let card = tempfile::tempdir().expect("card");
+    fs::write(card.path().join("zuluscsi.ini"), "[SCSI]\n#EnableSCSI2 = 1\n").expect("ini");
+    let src_dir = tempfile::tempdir().expect("src");
+    let src = src_dir.path().join("made.img");
+    format_asr_image(&src, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).expect("fmt");
+    let report = ensiq_core::place_asr_image_on_card(card.path(), &src, 4, "STUDIO").expect("place");
+    assert_eq!(report.scsi_id, 4);
+    assert_eq!(report.device_id, 5);
+    assert!(report.contiguous);
+    let vol = Volume::open(&card.path().join("HD4.img")).expect("volume");
+    let id = vol.identity().expect("identity");
+    assert_eq!(id.device_id, 5);
+    assert_eq!(String::from_utf8_lossy(&id.volume_label[..7]).trim_end(), "STUDIO");
+    let ini = fs::read_to_string(card.path().join("zuluscsi.ini")).expect("read ini");
+    for key in [
+        "SelectionDelay = 255",
+        "Quirks = 0",
+        "EnableUnitAttention = 0",
+        "EnableSCSI2 = 1",
+        "EnableSelLatch = 0",
+        "MapLunsToIDs = 0",
+        "EnableParity = 1",
+        "Type = 0",
+        "BlockSize = 512",
+        "SectorsPerTrack = 0",
+        "HeadsPerCylinder = 0",
+    ] {
+        assert!(ini.lines().any(|line| line.trim() == key), "{key} missing:\n{ini}");
+    }
+    let again = ensiq_core::place_asr_image_on_card(card.path(), &src, 3, "STUDIO");
+    assert!(again.is_err());
+}
+
+#[test]
 fn test_audit_flags_shared_label_and_wrong_device() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("zuluscsi.ini"), "[SCSI]\n").expect("ini");
@@ -387,4 +435,27 @@ fn test_boot_advisories_for_slot5_unit() {
         .any(|a| matches!(a, Advisory::RootSlot5NotMacro)));
     let mac = Advisory::from_root_slot5(Some(FileType::Macro));
     assert!(mac.is_empty());
+}
+#[test]
+fn test_boot_meta_signature_alone_is_not_an_operating_system() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("os-sig-only.img");
+    write_volume(&path, |img| {
+        img[2 * BLOCK + 28] = b'O';
+        img[2 * BLOCK + 29] = b'S';
+    });
+    let vol = Volume::open(&path).expect("open");
+    assert!(!vol.boot_meta().expect("boot_meta").os_present);
+}
+
+#[test]
+fn test_boot_meta_asr_os_file_type_counts_as_operating_system() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("os-asr.img");
+    write_volume(&path, |img| {
+        let os = pack_dir_entry(0x20, "ASR-10 OS", 5, 5, 6);
+        plant_root_dir_slot(img, 0, &os);
+    });
+    let vol = Volume::open(&path).expect("open");
+    assert!(vol.boot_meta().expect("boot_meta").os_present);
 }

@@ -339,6 +339,31 @@ fn path_ending_on_file(vol: &Volume, slots: &[u8], index_slots: usize) -> Option
     None
 }
 
+/// After this volume's device byte or label changes, rewrite tracks that still
+/// name `previous_label` (the 7 characters a bank stores). Other disk names stay.
+pub fn retarget_banks_from_label(
+    vol: &mut Volume,
+    previous_label: &str,
+) -> Result<usize, BankPathError> {
+    let (device, disk) = this_disk(vol)?;
+    let mut banks = Vec::new();
+    collect_banks(vol, DirId::ROOT, &mut banks)?;
+    let mut patched = 0usize;
+    for (dir, index) in banks {
+        patched += retarget_one(
+            vol,
+            dir,
+            index,
+            device,
+            &disk,
+            &[],
+            true,
+            Some(previous_label),
+        )?;
+    }
+    Ok(patched)
+}
+
 /// Stamp this disk's device and 7-character name onto every bank in `dir` and below.
 /// Slot numbers stay counted from the volume root.
 pub fn retarget_banks_under(vol: &mut Volume, dir: DirId) -> Result<usize, BankPathError> {
@@ -479,7 +504,7 @@ fn retarget_one(
         }
         let path = match apply_replacements(&raw, replacements) {
             Some(next) => next,
-            None if only_matches => continue,
+            None if only_matches && !replacements.is_empty() => continue,
             None => path_through_file(vol, &raw),
         };
         let trimmed = path_through_file(vol, &path);

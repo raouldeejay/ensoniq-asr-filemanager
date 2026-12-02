@@ -87,3 +87,28 @@ fn test_install_os_on_root_from_image_copies_versions() {
     assert_eq!(meta.disk_os_version, Some((3, 50)));
     assert_eq!(meta.rom_os_version, Some((1, 50)));
 }
+#[test]
+fn test_install_replaces_an_asr_10_os_file_instead_of_adding_a_second() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img = dir.path().join("target.img");
+    format_asr_image(&img, 512 * 1024, &EnsoniqName::new("TARGET"), Force::NO).expect("format");
+    let first = dir.path().join("OLD.efe");
+    write_minimal_efe(&first, "ASR-10 OS", 0x20, 4);
+    let mut vol = Volume::open_rw(&img).expect("open");
+    vol.put_efe(DirId::ROOT, &EnsoniqName::new("ASR-10 OS"), &first).expect("put old");
+
+    let next = dir.path().join("NEW.efa");
+    write_minimal_efe(&next, "ASR-10 OS", 0x20, 6);
+    install_os_on_root(&mut vol, &next).expect("install");
+
+    let systems: Vec<_> = vol
+        .read_dir(DirId::ROOT)
+        .expect("root")
+        .entries
+        .into_iter()
+        .filter(|e| e.file_type.is_operating_system())
+        .collect();
+    assert_eq!(systems.len(), 1, "{systems:?}");
+    assert_eq!(systems[0].index, 0);
+    assert_eq!(systems[0].size_blocks, 6);
+}

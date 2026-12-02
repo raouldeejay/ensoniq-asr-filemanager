@@ -460,7 +460,7 @@ pub fn move_disk_entries(
                 file_type: FileType::ParentLink,
                 index: 0,
                 size_blocks: 0,
-                contiguous_blocks: 0,
+                contiguous_blocks: 2,
                 first_block: dst.0,
                 is_presentation_slot: false,
             };
@@ -564,4 +564,77 @@ pub fn sort_directory_by_name(vol: &mut Volume, dir: DirId, chain: &[u8]) -> Res
     rewrite_bank_slot_paths(vol, &replacements)
         .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))?;
     Ok(())
+}
+
+/// Move `from_index` to the place of `before_index` in this directory.
+/// The OS in root slot 0 stays put. Banks are not rewritten; the returned
+/// slot paths are what [`apply_slot_replacements`] later writes.
+pub fn reorder_entry(
+    vol: &mut Volume,
+    dir: DirId,
+    chain: &[u8],
+    from_index: u8,
+    before_index: u8,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, VolumeError> {
+    if from_index == before_index {
+        return Ok(Vec::new());
+    }
+    let listing = vol.read_dir(dir)?;
+    let Some(from) = listing.entries.iter().find(|e| e.index == from_index) else {
+        return Err(VolumeError::EmptySlot(from_index));
+    };
+    if is_fixed_os(dir, from) {
+        return Ok(Vec::new());
+    }
+    if listing
+        .entries
+        .iter()
+        .any(|e| e.index == before_index && is_fixed_os(dir, e))
+    {
+        return Ok(Vec::new());
+    }
+    let mut movable: Vec<DirEntry> = listing
+        .entries
+        .into_iter()
+        .filter(|e| !is_fixed_os(dir, e))
+        .collect();
+    let slots: Vec<u8> = movable.iter().map(|e| e.index).collect();
+    let Some(from_pos) = movable.iter().position(|e| e.index == from_index) else {
+        return Ok(Vec::new());
+    };
+    let item = movable.remove(from_pos);
+    let insert_at = movable
+        .iter()
+        .position(|e| e.index == before_index)
+        .unwrap_or(movable.len());
+    movable.insert(insert_at, item);
+    for slot in &slots {
+        vol.write_dir_entry_raw(dir, *slot, &[0u8; DIR_ENTRY_LEN])?;
+    }
+    let mut replacements = Vec::new();
+    for (mut entry, slot) in movable.into_iter().zip(slots) {
+        if entry.index != slot {
+            let mut old_path = chain.to_vec();
+            old_path.push(entry.index);
+            let mut new_path = chain.to_vec();
+            new_path.push(slot);
+            replacements.push((old_path, new_path));
+        }
+        entry.index = slot;
+        vol.write_dir_entry(dir, slot, &entry)?;
+    }
+    Ok(replacements)
+}
+
+/// Write bank tracks on this disk to the slot paths gathered while reordering.
+pub fn apply_slot_replacements(
+    vol: &mut Volume,
+    replacements: &[(Vec<u8>, Vec<u8>)],
+) -> Result<usize, VolumeError> {
+    rewrite_bank_slot_paths(vol, replacements)
+        .map_err(|e| VolumeError::Io(std::io::Error::other(e.to_string())))
+}
+
+fn is_fixed_os(dir: DirId, entry: &DirEntry) -> bool {
+    dir == DirId::ROOT && entry.index == 0 && entry.file_type.is_operating_system()
 }

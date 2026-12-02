@@ -18,6 +18,8 @@ const FAT_TRAILER: &[u8; 2] = b"FB";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatReport {
     pub capacity_class: CapacityClass,
+    /// The host kept the new file in one extent, or could not say.
+    pub contiguous: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,9 +98,12 @@ pub fn format_asr_image_with_available(
         });
     }
 
-    write_formatted_image(path, size_bytes, total_blocks, label)?;
+    let contiguous = write_formatted_image(path, size_bytes, total_blocks, label)?;
 
-    Ok(FormatReport { capacity_class })
+    Ok(FormatReport {
+        capacity_class,
+        contiguous,
+    })
 }
 
 fn write_formatted_image(
@@ -106,50 +111,66 @@ fn write_formatted_image(
     size_bytes: u64,
     total_blocks: u32,
     label: &EnsoniqName,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(path)?;
+    let reserved = super::extent::reserve_one_extent(&file, size_bytes);
     file.set_len(size_bytes)?;
     file.seek(SeekFrom::Start(0))?;
 
-    // Block 0 left zeroed (boot/reserved on hardware).
+    // Block 0 left zeroed. A hard disk's unused blocks stay zero; 6D B6 is the floppy filler.
 
-    // Block 1: device ID + volume label.
-    let mut dev = [0u8; BLOCK_SIZE as usize];
-    dev[0x26] = b'I';
-    dev[0x27] = b'D';
-    dev[30] = 0xFF;
-    let name = label.as_str();
-    let name_bytes = name.as_bytes();
-    let n = name_bytes.len().min(12);
-    dev[31..31 + n].copy_from_slice(&name_bytes[..n]);
-    write_block(&mut file, DEVICE_ID_BLOCK, &dev)?;
+    let fat_blocks_needed = fat_sector_count(total_blocks);
+    let first_data = FAT_START_BLOCK as u32 + fat_blocks_needed;
+    let free = total_blocks.saturating_sub(first_data);
 
-    // Block 2: OS / free-block count.
-    let free = total_blocks.saturating_sub(RESERVED_BLOCKS);
+    // Block 2 first, so the device block can carry the copy the ASR writes at 0x28.
     let mut os_blk = [0u8; BLOCK_SIZE as usize];
     os_blk[0..4].copy_from_slice(&free.to_be_bytes());
+    os_blk[28] = b'O';
+    os_blk[29] = b'S';
     write_block(&mut file, OS_BLOCK, &os_blk)?;
 
-    // Blocks 3–4: empty root directory.
+    // Block 1: version 2, 512-byte blocks, the real block count, 7-character label.
+    let mut dev = [0u8; BLOCK_SIZE as usize];
+    dev[1] = 0x80; // set on both reference disks and by EpsLin
+    dev[2] = 0x02;
+    dev[0x0a..0x0e].copy_from_slice(&512u32.to_be_bytes());
+    dev[0x0e..0x12].copy_from_slice(&total_blocks.to_be_bytes());
+    dev[0x1e] = 0xFF;
+    let name_bytes = label.as_str().as_bytes();
+    let n = name_bytes.len().min(7);
+    dev[31..31 + n].copy_from_slice(&name_bytes[..n]);
+    for byte in &mut dev[31 + n..38] {
+        *byte = b' ';
+    }
+    dev[0x26] = b'I';
+    dev[0x27] = b'D';
+    dev[0x28..0x50].copy_from_slice(&os_blk[..0x28]);
+    write_block(&mut file, DEVICE_ID_BLOCK, &dev)?;
+
+    // Blocks 3–4: empty root. The second block ends in DR.
     let empty_dir = [0u8; BLOCK_SIZE as usize];
     write_block(&mut file, ROOT_DIR_BLOCK, &empty_dir)?;
-    write_block(&mut file, ROOT_DIR_BLOCK + 1, &empty_dir)?;
+    let mut root_tail = [0u8; BLOCK_SIZE as usize];
+    root_tail[510] = b'D';
+    root_tail[511] = b'R';
+    write_block(&mut file, ROOT_DIR_BLOCK + 1, &root_tail)?;
 
-    // FAT: mark system blocks EOF, zero = free data blocks.
-    let fat_blocks_needed = fat_sector_count(total_blocks);
+    // Every allocation block ends in FB. The header and the table are marked in use.
     let mut fat_buf = vec![0u8; (fat_blocks_needed as usize) * BLOCK_SIZE as usize];
-    for b in 0..RESERVED_BLOCKS {
-        put_fat_in_buffer(&mut fat_buf, b, 1);
+    for index in 0..fat_blocks_needed as usize {
+        let off = index * BLOCK_SIZE as usize;
+        fat_buf[off + 510] = FAT_TRAILER[0];
+        fat_buf[off + 511] = FAT_TRAILER[1];
     }
-    // Trailer on first FAT sector.
-    let first = fat_buf.len().min(BLOCK_SIZE as usize);
-    if first >= 512 {
-        fat_buf[510] = FAT_TRAILER[0];
-        fat_buf[511] = FAT_TRAILER[1];
+    for block in 0..first_data {
+        let off = (block as usize / FAT_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE as usize
+            + (block as usize % FAT_ENTRIES_PER_BLOCK as usize) * 3;
+        fat_buf[off + 2] = 1;
     }
     for i in 0..fat_blocks_needed {
         let off = (i as usize) * BLOCK_SIZE as usize;
@@ -158,25 +179,16 @@ fn write_formatted_image(
     }
 
     file.sync_all()?;
-    Ok(())
+    Ok(reserved || super::extent::file_is_one_extent(path))
+}
+
+pub(crate) fn first_file_block(total_blocks: u32) -> u32 {
+    FAT_START_BLOCK as u32 + fat_sector_count(total_blocks.max(1))
 }
 
 pub(crate) fn fat_sector_count(total_blocks: u32) -> u32 {
     let entries = total_blocks.max(1);
     entries.div_ceil(FAT_ENTRIES_PER_BLOCK)
-}
-
-pub(crate) fn put_fat_in_buffer(fat: &mut [u8], block: u32, value: u32) {
-    let fat_start = FAT_START_BLOCK as usize;
-    let fat_block = fat_start + block as usize / FAT_ENTRIES_PER_BLOCK as usize;
-    let pos = (block as usize % FAT_ENTRIES_PER_BLOCK as usize) * 3;
-    let off = fat_block * BLOCK_SIZE as usize + pos;
-    if off + 3 > fat.len() {
-        return;
-    }
-    fat[off] = ((value >> 16) & 0xFF) as u8;
-    fat[off + 1] = ((value >> 8) & 0xFF) as u8;
-    fat[off + 2] = (value & 0xFF) as u8;
 }
 
 fn write_block(file: &mut File, block: u32, data: &[u8]) -> std::io::Result<()> {

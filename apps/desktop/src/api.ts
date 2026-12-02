@@ -129,7 +129,7 @@ export const api = {
   setSlot5: (image: string, index: number) => invoke<BootMetaRow>("set_slot5", { image, index }),
   zuluList: (cardDir: string) => invoke<ZuluImageRow[]>("zulu_list", { cardDir }),
   zuluCreateHd: (cardDir: string, id: number, size: number, force: boolean, label: string) =>
-    invoke<{ path: string; capacity_class: string }>("zulu_create_hd", {
+    invoke<{ path: string; capacity_class: string; contiguous: boolean }>("zulu_create_hd", {
       cardDir,
       id,
       size,
@@ -138,6 +138,16 @@ export const api = {
       seedDirs: true,
       force,
     }),
+  zuluPlaceHd: (cardDir: string, image: string, id: number, label: string) =>
+    invoke<{
+      path: string;
+      scsi_id: number;
+      device_id: number;
+      label: string;
+      banks: number;
+      contiguous: boolean;
+      repaired: boolean;
+    }>("zulu_place_hd", { cardDir, image, id, label }),
   zuluCreateCard: (
     cardDir: string,
     id: number,
@@ -145,7 +155,9 @@ export const api = {
     force: boolean,
     label: string,
   ) =>
-    invoke<{ path: string; image: string; capacity_class: string }>("zulu_create_card", {
+    invoke<{ path: string; image: string; capacity_class: string; contiguous: boolean }>(
+      "zulu_create_card",
+      {
       cardDir,
       id,
       size,
@@ -153,12 +165,27 @@ export const api = {
       force,
     }),
   volFormat: (path: string, size: number, force: boolean, label: string) =>
-    invoke<{ path: string; size: number; capacity_class: string }>("vol_format", {
+    invoke<{ path: string; size: number; capacity_class: string; contiguous: boolean }>("vol_format", {
       path,
       size,
       label,
       force,
     }),
+  volRepairDirectory: (image: string) =>
+    invoke<{ parents: number; junk_slots: number }>("vol_repair_directory", { image }),
+  volLayoutHealth: (image: string) =>
+    invoke<{
+      readable: boolean;
+      size_missing: boolean;
+      directory_mark_missing: boolean;
+      fat_mark_missing: boolean;
+      files_inside_table: boolean;
+      broken_chains: number;
+      bad_parents: number;
+    }>("vol_layout_health", { image }),
+  volSetSource: (image: string | null) => invoke<void>("vol_set_source", { image }),
+  volRepairLayout: (image: string) =>
+    invoke<{ relocated: number; parents: number; junk_slots: number; directories: number }>("vol_repair_layout", { image }),
   installOs: (volume: string, osSource: string) =>
     invoke<void>("install_os", { volume, osSource }),
   hostLs: (path: string) =>
@@ -185,6 +212,25 @@ export const api = {
       folderDepth: args.folderDepth,
       rewriteBanks: args.rewriteBanks,
     }),
+  volFacts: (image: string) =>
+    invoke<{
+      label: string;
+      device_id: number;
+      size_bytes: number;
+      free_bytes: number;
+      os_present: boolean;
+      disk_os_version: [number, number] | null;
+      rom_os_version: [number, number] | null;
+    }>("vol_facts", { image }),
+  volReorder: (image: string, dirPath: string[], fromIndex: number, beforeIndex: number) =>
+    invoke<{ from: number[]; to: number[] }[]>("vol_reorder", {
+      image,
+      dirPath,
+      fromIndex,
+      beforeIndex,
+    }),
+  volApplySlots: (image: string, moves: { from: number[]; to: number[] }[]) =>
+    invoke<number>("vol_apply_slots", { image, moves }),
   volSort: (image: string, dirPath: string[]) => invoke<void>("vol_sort", { image, dirPath }),
   volRemove: (image: string, dirPath: string[], indexes: number[]) =>
     invoke<void>("vol_remove", { image, dirPath, indexes }),
@@ -199,7 +245,7 @@ export const api = {
   volIdentity: (image: string) =>
     invoke<{ device_id: number; label: string }>("vol_identity", { image }),
   volSetIdentity: (image: string, deviceId: number, label: string) =>
-    invoke<{ device_id: number; label: string }>("vol_set_identity", {
+    invoke<{ device_id: number; label: string; banks: number }>("vol_set_identity", {
       image,
       deviceId,
       label,

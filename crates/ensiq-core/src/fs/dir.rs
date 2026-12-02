@@ -101,6 +101,11 @@ impl FileType {
         }
     }
 
+    /// EPS (0x01), EPS-16+ (0x1B) and ASR-10 (0x20) operating-system files.
+    pub fn is_operating_system(self) -> bool {
+        matches!(self, Self::OperatingSystem | Self::Other(0x1B) | Self::Other(0x20))
+    }
+
     /// User-facing file/folder (excludes empty slots and parent-directory links).
     pub fn is_listed(self) -> bool {
         !matches!(self, Self::Empty | Self::ParentLink)

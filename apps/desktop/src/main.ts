@@ -11,6 +11,17 @@ import {
 type PaneId = "left" | "right";
 
 type HostRow = { name: string; path: string; is_dir: boolean; file_type: string };
+type SlotMove = { from: number[]; to: number[] };
+type VolFacts = {
+  label: string;
+  device_id: number;
+  size_bytes: number;
+  free_bytes: number;
+  os_present: boolean;
+  disk_os_version: [number, number] | null;
+  rom_os_version: [number, number] | null;
+};
+type ZuluChoice = { id: number; path: string; text: string };
 
 type PaneState = {
   label: string;
@@ -20,6 +31,7 @@ type PaneState = {
   dirPath: string[];
   listing: VolLsJson | null;
   bootMeta: BootMetaRow | null;
+  facts: VolFacts | null;
   selectedIndex: number | null;
   selectedIndexes: number[];
   hostRoot: string | null;
@@ -28,6 +40,10 @@ type PaneState = {
   selectedPaths: string[];
   writePolicy: string | null;
   scsiId: number | null;
+  zuluImages: ZuluChoice[];
+  pending: SlotMove[];
+  pendingHold: boolean;
+  pendingTimer: number | null;
 };
 
 function emptyPane(label: string): PaneState {
@@ -39,6 +55,7 @@ function emptyPane(label: string): PaneState {
     dirPath: [],
     listing: null,
     bootMeta: null,
+    facts: null,
     selectedIndex: null,
     selectedIndexes: [],
     hostRoot: null,
@@ -47,6 +64,10 @@ function emptyPane(label: string): PaneState {
     selectedPaths: [],
     writePolicy: null,
     scsiId: null,
+    zuluImages: [],
+    pending: [],
+    pendingHold: false,
+    pendingTimer: null,
   };
 }
 
@@ -69,11 +90,14 @@ function setStatus(msg: string, isError = false) {
 
 async function refreshPane(pane: PaneId) {
   const p = state[pane];
+  // The backend refuses every write to the left disk, whatever the UI does.
+  if (pane === "left") await api.volSetSource(p.imagePath).catch(() => {});
   if (p.hostPath) {
     try {
       p.hostEntries = await api.hostLs(p.hostPath);
       p.listing = null;
       p.bootMeta = null;
+      p.facts = null;
       renderPane(pane);
     } catch (e) {
       setStatus(`${pane}: ${e}`, true);
@@ -82,48 +106,124 @@ async function refreshPane(pane: PaneId) {
   }
   if (!p.imagePath) {
     p.hostEntries = null;
+    p.facts = null;
     renderPane(pane);
     return;
   }
   try {
     p.listing = await api.volLs(p.imagePath, p.dirPath);
-    p.bootMeta =
-      p.dirPath.length === 0 ? await api.bootMeta(p.imagePath) : null;
+    p.bootMeta = p.dirPath.length === 0 ? await api.bootMeta(p.imagePath) : null;
+    p.facts = await api.volFacts(p.imagePath);
     renderPane(pane);
   } catch (e) {
     setStatus(`${pane}: ${e}`, true);
   }
 }
 
-function capacityClassWarn(klass: string): string {
-  if (klass === "warn_large") return "warn";
-  if (klass === "refuse_or_confirm") return "danger";
-  return "";
+function otherPane(pane: PaneId): PaneId {
+  return pane === "left" ? "right" : "left";
+}
+
+function formatBytes(bytes: number): string {
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (gib >= 0.1) return `${gib.toFixed(1)} GiB`;
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MiB`;
+}
+
+function osFact(facts: VolFacts): string {
+  if (facts.disk_os_version) {
+    const [major, minor] = facts.disk_os_version;
+    const rom = facts.rom_os_version
+      ? ` · ROM ${facts.rom_os_version[0]}.${facts.rom_os_version[1]}`
+      : "";
+    return `OS ${major}.${minor}${rom}`;
+  }
+  return facts.os_present ? "OS installed" : "No OS";
+}
+
+function renderDiskHead(pane: PaneId) {
+  const p = state[pane];
+  const name = el<HTMLButtonElement>(`#volume-${pane}`);
+  const facts = el<HTMLElement>(`#facts-${pane}`);
+  const pending = el<HTMLButtonElement>(`#pending-${pane}`);
+  if (p.facts) {
+    const scsi = p.scsiId === null ? "" : ` · HD${p.scsiId}`;
+    name.textContent = `${p.facts.label}${scsi} · device ${p.facts.device_id}`;
+    facts.textContent = `${formatBytes(p.facts.free_bytes)} free of ${formatBytes(p.facts.size_bytes)} · ${osFact(p.facts)}`;
+  } else if (p.hostPath) {
+    name.textContent = p.hostPath.split("/").pop() || p.hostPath;
+    facts.textContent = "Folder on this Mac";
+  } else {
+    name.textContent = p.label;
+    facts.textContent = "";
+  }
+  pending.hidden = p.pending.length === 0;
+  const root = el<HTMLElement>(`#pane-${pane}`);
+  const empty = root.querySelector<HTMLElement>(".empty-state")!;
+  const table = root.querySelector("table")!;
+  const showEmpty = !p.imagePath && !p.hostPath;
+  empty.hidden = !showEmpty;
+  table.hidden = showEmpty;
+  if (showEmpty) {
+    empty.innerHTML = "";
+    for (const [label, run] of [
+      ["Open image…", () => openImageOnPane(pane)],
+      ["Open folder…", () => openFolderOnPane(pane)],
+      ["Open Zulu card…", () => openZuluCard(pane)],
+    ] as const) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", () => run());
+      empty.appendChild(button);
+    }
+  }
+  renderCommands(pane);
+}
+
+function renderCommands(pane: PaneId) {
+  const bar = el<HTMLElement>(`#commands-${pane}`);
+  bar.innerHTML = "";
+  for (const command of commandsFor(pane)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = command.label;
+    button.addEventListener("click", () => command.run());
+    bar.appendChild(button);
+  }
+}
+
+function commandsFor(pane: PaneId): { label: string; run: () => void }[] {
+  const p = state[pane];
+  const cmds: { label: string; run: () => void }[] = [];
+  const selected = p.listing?.entries.filter((e) => p.selectedIndexes.includes(e.index)) ?? [];
+  if (selected.length > 0 || p.selectedPaths.length > 0) {
+    const dest = state[otherPane(pane)];
+    const destName = dest.facts?.label ?? dest.label;
+    cmds.push({ label: `Copy to ${destName}`, run: () => copySelection(pane, false) });
+    if (selected.length === 1 && isBankType(selected[0].file_type)) {
+      cmds.push({ label: "Bank paths", run: () => showBankPaths(pane) });
+    }
+    if (selected.length === 1 && selected[0].file_type === "dir") {
+      cmds.push({ label: "Reset banks", run: () => resetBanks(pane) });
+    }
+    if (selected.some((entry) => entry.file_type === "dir") && selected.length > 1) {
+      cmds.push({ label: "Move into folder", run: () => moveIntoFolder(pane) });
+    }
+    cmds.push({ label: "Remove", run: () => removeFromPane(pane) });
+  }
+  return cmds;
 }
 
 function renderPane(pane: PaneId) {
   const p = state[pane];
   const root = el<HTMLElement>(`#pane-${pane}`);
-  const pathEl = root.querySelector(".pane-path")!;
-  const metaEl = root.querySelector(".pane-meta")!;
   const tbody = root.querySelector("tbody")!;
-
-  pathEl.textContent = p.hostPath ?? p.sourcePath ?? p.imagePath ?? "(no volume)";
-  const parts: string[] = [];
-  if (p.hostPath) parts.push("folder");
-  if (p.writePolicy) parts.push(`policy: ${p.writePolicy}`);
-  if (p.listing) {
-    parts.push(`entries ${p.listing.used}/${p.listing.max}`);
-    if (p.listing.presentation_badge && p.dirPath.length === 0) {
-      parts.push(`presentation: ${p.listing.presentation_badge}`);
-    }
-  }
-  if (p.bootMeta) {
-    parts.push(`OS: ${p.bootMeta.os_present ? "present" : "absent"}`);
-    for (const a of p.bootMeta.advisories) parts.push(`⚠ ${a}`);
-  }
-  metaEl.textContent = parts.join(" · ");
-  metaEl.className = "pane-meta";
+  renderDiskHead(pane);
+  const switchBtn = el<HTMLButtonElement>(`#show-${pane}`);
+  if (p.facts) switchBtn.textContent = p.facts.label;
+  else if (p.hostPath) switchBtn.textContent = p.hostPath.split("/").pop() || p.label;
+  else switchBtn.textContent = p.label;
 
   tbody.innerHTML = "";
   if (p.hostPath && p.hostEntries) {
@@ -139,6 +239,20 @@ function renderPane(pane: PaneId) {
         <td></td>
         <td></td>
       `;
+      tr.draggable = true;
+      bindPressMenu(tr, (x, y) => {
+        if (!p.selectedPaths.includes(entry.path)) {
+          p.selectedPaths = [entry.path];
+          renderPane(pane);
+        }
+        openMenu(pane, x, y, commandsFor(pane));
+      });
+      tr.addEventListener("dragstart", (ev) => {
+        ev.dataTransfer?.setData(
+          "application/x-ensiq",
+          JSON.stringify({ pane, paths: p.selectedPaths.includes(entry.path) ? p.selectedPaths : [entry.path] }),
+        );
+      });
       tr.addEventListener("click", (ev) => selectHost(pane, row, ev));
       tr.addEventListener("dblclick", async () => {
         if (entry.is_dir) {
@@ -172,6 +286,46 @@ function renderPane(pane: PaneId) {
       <td>${entry.size_blocks}</td>
       <td>${entry.badge ? escapeHtml(entry.badge) : entry.is_presentation_slot ? "#5" : ""}</td>
     `;
+    const fixedOs = entry.file_type === "os" && entry.index === 0 && p.dirPath.length === 0;
+    tr.draggable = !fixedOs;
+    tr.addEventListener("dragstart", (ev) => {
+      if (fixedOs) {
+        ev.preventDefault();
+        return;
+      }
+      const indexes = p.selectedIndexes.includes(entry.index) ? p.selectedIndexes : [entry.index];
+      ev.dataTransfer?.setData(
+        "application/x-ensiq",
+        JSON.stringify({ pane, dirPath: p.dirPath, indexes, image: p.imagePath }),
+      );
+      if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "copyMove";
+    });
+    tr.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = ev.altKey ? "move" : "copy";
+    });
+    tr.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void onDropRow(pane, entry.index, entry.file_type, entry.name, ev);
+    });
+    bindPressMenu(tr, (x, y) => {
+      if (!p.selectedIndexes.includes(entry.index)) {
+        p.selectedIndexes = [entry.index];
+        p.selectedIndex = entry.index;
+        renderPane(pane);
+      }
+      openMenu(pane, x, y, commandsFor(pane));
+    });
+    tr.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      if (!p.selectedIndexes.includes(entry.index)) {
+        p.selectedIndexes = [entry.index];
+        p.selectedIndex = entry.index;
+        renderPane(pane);
+      }
+      openMenu(pane, ev.clientX, ev.clientY, commandsFor(pane));
+    });
     tr.addEventListener("click", (ev) => selectDisk(pane, entry.index, ev));
     tr.addEventListener("dblclick", async () => {
       if (entry.file_type === "dir" && entry.name) {
@@ -305,10 +459,12 @@ async function openImageOnPane(pane: PaneId) {
 }
 
 async function openPathOnPane(pane: PaneId, path: string) {
+  await leaveDisk(pane);
   try {
     const summary = await api.openSource(path);
     const p = state[pane];
     p.cardDir = null;
+    p.zuluImages = [];
     p.scsiId = null;
     p.sourcePath = path;
     p.hostPath = null;
@@ -320,10 +476,10 @@ async function openPathOnPane(pane: PaneId, path: string) {
     p.selectedPaths = [];
     if (summary.kind === "volume" && summary.volume_path) {
       p.imagePath = summary.volume_path;
-      p.writePolicy = summary.write_policy;
+      p.writePolicy = pane === "left" ? "read_only_source" : summary.write_policy;
     } else if (summary.kind === "volume") {
       p.imagePath = path;
-      p.writePolicy = summary.write_policy;
+      p.writePolicy = pane === "left" ? "read_only_source" : summary.write_policy;
     } else {
       setStatus(`${summary.kind} opened read-only at ${path}; pick a .img to list/copy.`, true);
       return;
@@ -331,6 +487,7 @@ async function openPathOnPane(pane: PaneId, path: string) {
     await refreshPane(pane);
     const mode = p.writePolicy === "read_only_source" ? " (read-only)" : "";
     setStatus(`Opened on ${pane}: ${p.sourcePath ?? p.imagePath}${mode}`);
+    if (p.imagePath) await offerLayoutRepair(pane, p.imagePath);
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -348,28 +505,25 @@ async function openZuluCard(pane: PaneId) {
 
 async function loadZuluCard(pane: PaneId, cardDir: string) {
   const images = await api.zuluList(cardDir);
-    state[pane].cardDir = cardDir;
-    state[pane].hostPath = null;
-    state[pane].hostRoot = null;
-    state[pane].hostEntries = null;
-    state[pane].selectedPaths = [];
-    const listEl = el<HTMLSelectElement>(`#zulu-pick-${pane}`);
-    listEl.innerHTML = "";
-    for (const img of images) {
-      const opt = document.createElement("option");
-      opt.value = img.path;
-      opt.dataset.scsi = String(img.id);
-      opt.textContent = `HD${img.id} (${img.kind}) ${img.volume_label ?? img.label_hint ?? ""}`.trim();
-      listEl.appendChild(opt);
-    }
-    listEl.hidden = images.length === 0;
-    if (images.length > 0) {
-      state[pane].imagePath = images[0].path;
-      state[pane].scsiId = images[0].id;
-      state[pane].writePolicy = "writable_raw";
-      state[pane].dirPath = [];
-      await refreshPane(pane);
-    }
+  const p = state[pane];
+  p.cardDir = cardDir;
+  p.hostPath = null;
+  p.hostRoot = null;
+  p.hostEntries = null;
+  p.selectedPaths = [];
+  p.zuluImages = images.map((img) => ({
+    id: img.id,
+    path: img.path,
+    text: `HD${img.id} ${img.volume_label ?? img.label_hint ?? img.kind}`.trim(),
+  }));
+  if (images.length > 0) {
+    p.imagePath = images[0].path;
+    p.scsiId = images[0].id;
+    p.writePolicy = pane === "left" ? "read_only_source" : "writable_raw";
+    p.dirPath = [];
+    await refreshPane(pane);
+    if (p.imagePath) await offerLayoutRepair(pane, p.imagePath);
+  }
     const problems = images.flatMap((img) => img.notes.map((note) => `HD${img.id}: ${note}`));
     setStatus(
       problems.length
@@ -379,23 +533,27 @@ async function loadZuluCard(pane: PaneId, cardDir: string) {
     );
 }
 
-async function onZuluPickChange(pane: PaneId) {
-  const sel = el<HTMLSelectElement>(`#zulu-pick-${pane}`);
-  state[pane].imagePath = sel.value;
-  const scsi = sel.selectedOptions[0]?.dataset.scsi;
-  state[pane].scsiId = scsi === undefined ? null : Number(scsi);
+async function onZuluPickChange(pane: PaneId, path: string, id: number) {
+  await leaveDisk(pane);
+  state[pane].imagePath = path;
+  state[pane].scsiId = id;
   state[pane].dirPath = [];
+  state[pane].selectedIndexes = [];
   await refreshPane(pane);
+  if (state[pane].imagePath) await offerLayoutRepair(pane, state[pane].imagePath);
 }
 
 async function openFolderOnPane(pane: PaneId) {
   const path = await pickFile("Open a folder of EFE and EFA files", true);
   if (!path) return;
+  await leaveDisk(pane);
   const p = state[pane];
   p.hostRoot = path;
   p.hostPath = path;
   p.imagePath = null;
   p.cardDir = null;
+  p.zuluImages = [];
+  p.facts = null;
   p.listing = null;
   p.bootMeta = null;
   p.dirPath = [];
@@ -408,6 +566,10 @@ async function openFolderOnPane(pane: PaneId) {
 }
 
 function requireWritableDisk(pane: PaneId): boolean {
+  if (pane === "left") {
+    setStatus("The source disk is read-only. Change the destination.", true);
+    return false;
+  }
   const p = state[pane];
   if (p.writePolicy && p.writePolicy !== "writable_raw") {
     setStatus("That disk is read-only.", true);
@@ -420,8 +582,8 @@ function requireWritableDisk(pane: PaneId): boolean {
   return true;
 }
 
-function folderName(pane: PaneId): string {
-  return el<HTMLInputElement>(`#folder-${pane}`).value.trim();
+function folderName(_pane: PaneId): string {
+  return "";
 }
 
 async function resetBanks(pane: PaneId) {
@@ -471,18 +633,29 @@ async function setDiskIdentity(pane: PaneId) {
   const p = state[pane];
   try {
     const current = await api.volIdentity(p.imagePath!);
-    const label = window.prompt("Disk label (7 characters, the part a bank stores)", current.label);
-    if (label === null) return;
     const suggested = p.scsiId === null ? String(current.device_id) : String(p.scsiId + 1);
-    const deviceText = window.prompt("Device byte (0 floppy, 1–8 = SCSI 0–7)", suggested);
-    if (deviceText === null) return;
-    const device = Number(deviceText);
+    const answer = await askSheet(
+      "Disk label",
+      [
+        { name: "label", label: "Label (7 characters, the part a bank stores)", value: current.label },
+        { name: "device", label: "Device byte (0 floppy, 1–8 = SCSI 0–7)", value: suggested },
+      ],
+      "Set label",
+    );
+    if (!answer) return;
+    const label = answer.label;
+    const device = Number(answer.device);
     if (!Number.isInteger(device) || device < 0 || device > 8) {
       setStatus("Device byte is 0 for the floppy, or 1–8 for SCSI ids 0–7.", true);
       return;
     }
     const saved = await api.volSetIdentity(p.imagePath!, device, label);
-    setStatus(`Disk label ${saved.label}, device ${saved.device_id}.`);
+    await refreshPane(pane);
+    const banks =
+      saved.banks === 0
+        ? "No bank track used the previous disk name."
+        : `Updated ${saved.banks} bank track${saved.banks === 1 ? "" : "s"} that used the previous name.`;
+    setStatus(`Disk label ${saved.label}, device ${saved.device_id}. ${banks}`);
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -490,16 +663,11 @@ async function setDiskIdentity(pane: PaneId) {
 
 async function newFolder(pane: PaneId) {
   if (!requireWritableDisk(pane)) return;
-  let name = folderName(pane);
+  const answer = await askSheet("New folder", [{ name: "name", label: "Folder name (12 characters)" }], "Create");
+  const name = answer?.name.trim() ?? "";
   if (!name) {
-    const typed = window.prompt("Folder name (12 characters)");
-    if (typed === null) return;
-    name = typed.trim();
-    if (!name) {
-      setStatus("Type a folder name.", true);
-      return;
-    }
-    el<HTMLInputElement>(`#folder-${pane}`).value = name;
+    if (answer) setStatus("Type a folder name.", true);
+    return;
   }
   const p = state[pane];
   try {
@@ -644,55 +812,36 @@ async function sortPane(pane: PaneId) {
   }
 }
 
-async function copyLeftToRight() {
-  const src = state.left;
-  const dst = state.right;
+async function copySelection(from: PaneId, move = false) {
+  const src = state[from];
+  const destId = otherPane(from);
+  const dst = state[destId];
   if (!dst.imagePath) {
-    setStatus("Open a disk as the destination.", true);
+    setStatus("Open a disk on the other side.", true);
     return;
   }
   if (dst.writePolicy && dst.writePolicy !== "writable_raw") {
-    setStatus("The destination is read-only.", true);
+    setStatus("The other disk is read-only.", true);
     return;
   }
-  const rewrite = el<HTMLInputElement>("#rewrite-banks").checked;
   try {
     if (src.hostPath) {
       if (src.selectedPaths.length === 0) {
         setStatus("Select one or more files or folders.", true);
         return;
       }
-      const row = await api.volImport(
-        dst.imagePath,
-        dst.dirPath,
-        src.selectedPaths,
-        dst.dirPath.length,
-      );
+      const row = await api.volImport(dst.imagePath, dst.dirPath, src.selectedPaths, dst.dirPath.length);
       setStatus(describeTransfer(row));
-      await refreshPane("right");
+      await refreshPane(destId);
       return;
     }
     if (!src.imagePath || src.selectedIndexes.length === 0) {
       setStatus("Select one or more files or folders.", true);
       return;
     }
-    if (src.selectedIndexes.length === 1) {
-      const only = src.listing?.entries.find((e) => e.index === src.selectedIndexes[0]);
-      const override = el<HTMLInputElement>("#copy-name").value.trim();
-      if (only && only.file_type !== "dir" && override) {
-        const row = await api.volCp({
-          src: src.imagePath,
-          dst: dst.imagePath,
-          srcIndex: only.index,
-          name: override,
-          rewriteBanks: rewrite,
-          srcDirPath: src.dirPath,
-          dstDirPath: dst.dirPath,
-        });
-        setStatus(`Copied to slot ${row.dst_index} as ${row.name}`);
-        await refreshPane("right");
-        return;
-      }
+    if (move && src.imagePath === dst.imagePath) {
+      setStatus("Hold Option and drop on a folder to move files inside this disk.", true);
+      return;
     }
     const row = await api.volCopyMany({
       src: src.imagePath,
@@ -701,12 +850,12 @@ async function copyLeftToRight() {
       srcDirPath: src.dirPath,
       dstDirPath: dst.dirPath,
       folderDepth: dst.dirPath.length,
-      rewriteBanks: rewrite,
+      rewriteBanks: true,
     });
-    setStatus(
-      `${describeTransfer(row)} Banks that named the source disk now use this disk and the new slots.`,
-    );
-    await refreshPane("right");
+    if (move && from !== "left") await api.volRemove(src.imagePath, src.dirPath, src.selectedIndexes);
+    setStatus(`${describeTransfer(row)} Banks that named the source disk now use this disk and the new slots.`);
+    await refreshPane(destId);
+    if (move && from !== "left") await refreshPane(from);
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -727,47 +876,52 @@ async function setSlot5On(pane: PaneId) {
   }
 }
 
-async function previewCapacity() {
-  const gib = Number(el<HTMLInputElement>("#size-gib").value) || 2;
-  const sizeBytes = Math.floor(gib * 1024 * 1024 * 1024);
-  const preview = await api.capacityPreview(sizeBytes);
-  const box = el<HTMLElement>("#capacity-hint");
-  box.textContent = preview.message;
-  box.className = `capacity-hint ${capacityClassWarn(preview.capacity_class)}`;
+async function diskSetup(
+  title: string,
+  askId = true,
+): Promise<{ label: string; gib: number; force: boolean; id: number } | null> {
+  const fields: SheetField[] = [
+    { name: "label", label: "Disk name", value: "LIBRARY" },
+    { name: "gib", label: "Size (GiB)", value: "2", type: "number" },
+  ];
+  if (askId) fields.push({ name: "id", label: "HD id (0–7, not 3)", value: "0", type: "number" });
+  const answer = await askSheet(title, fields, "Continue");
+  if (!answer) return null;
+  const gib = Number(answer.gib) || 2;
+  if (gib > 8) {
+    const forced = await askSheet("This image is above 8 GiB. Format it anyway?", [], "Force");
+    if (!forced) return null;
+  }
+  return {
+    label: (answer.label.trim() || "LIBRARY").slice(0, 12),
+    gib,
+    force: gib > 8,
+    id: Number(answer.id),
+  };
 }
 
-function diskLabel(): string {
-  const raw = el<HTMLInputElement>("#disk-name").value.trim();
-  return (raw || "LIBRARY").slice(0, 12);
-}
-
-async function formatDest() {
-  const label = diskLabel();
-  const path = await pickNewImage(`${label}.img`);
+async function formatImage(pane: PaneId) {
+  const setup = await diskSetup("Format a new image", false);
+  if (!setup) return;
+  const path = await pickNewImage(`${setup.label}.img`);
   if (!path) return;
-  const gib = Number(el<HTMLInputElement>("#size-gib").value) || 2;
-  const sizeBytes = Math.floor(gib * 1024 * 1024 * 1024);
-  const force = el<HTMLInputElement>("#force-large").checked;
+  const sizeBytes = Math.floor(setup.gib * 1024 * 1024 * 1024);
   try {
-    const row = await api.volFormat(path, sizeBytes, force, label);
-    state.right.imagePath = row.path;
-    state.right.writePolicy = "writable_raw";
-    state.right.cardDir = null;
-    state.right.dirPath = [];
-    await refreshPane("right");
-    setStatus(`Formatted ${row.path} as ${label} (${row.capacity_class})`);
+    const row = await api.volFormat(path, sizeBytes, setup.force, setup.label);
+    state[pane].imagePath = row.path;
+    state[pane].writePolicy = pane === "left" ? "read_only_source" : "writable_raw";
+    state[pane].cardDir = null;
+    state[pane].dirPath = [];
+    state[pane].zuluImages = [];
+    await refreshPane(pane);
+    setStatus(`Formatted ${row.path} as ${setup.label} (${row.capacity_class}). ${extentNote(row.contiguous)}`);
   } catch (e) {
     setStatus(String(e), true);
   }
 }
 
-async function installOsOnOpenDrive() {
-  const pane: PaneId | null = state.right.imagePath
-    ? "right"
-    : state.left.imagePath
-      ? "left"
-      : null;
-  if (!pane || !state[pane].imagePath) {
+async function installOsOnPane(pane: PaneId) {
+  if (!state[pane].imagePath) {
     setStatus("Open the drive that should receive the OS.", true);
     return;
   }
@@ -789,68 +943,442 @@ async function installOsOnOpenDrive() {
   }
 }
 
-async function createHdOnCard() {
-  const pane = state.left.cardDir ? "left" : state.right.cardDir ? "right" : null;
-  if (!pane) {
-    setStatus("Open a Zulu card, or use New Zulu card to make one.", true);
+async function createHdOnCard(pane: PaneId) {
+  if (!state[pane].cardDir) {
+    setStatus("Open a Zulu card on this side first.", true);
     return;
   }
-  const cardDir = state[pane].cardDir!;
-  const id = Number(el<HTMLInputElement>("#hd-id").value);
-  const gib = Number(el<HTMLInputElement>("#size-gib").value) || 2;
-  const sizeBytes = Math.floor(gib * 1024 * 1024 * 1024);
-  const force = el<HTMLInputElement>("#force-large").checked;
+  const setup = await diskSetup("Create an HD on this card");
+  if (!setup) return;
+  const sizeBytes = Math.floor(setup.gib * 1024 * 1024 * 1024);
   try {
-    const row = await api.zuluCreateHd(cardDir, id, sizeBytes, force, diskLabel());
-    await loadZuluCard(pane, cardDir);
-    setStatus(`Created ${row.path} (${row.capacity_class})`);
+    const row = await api.zuluCreateHd(state[pane].cardDir!, setup.id, sizeBytes, setup.force, setup.label);
+    await loadZuluCard(pane, state[pane].cardDir!);
+    setStatus(`Created ${row.path} (${row.capacity_class}). ${extentNote(row.contiguous)}`);
   } catch (e) {
     setStatus(String(e), true);
   }
 }
 
-async function createZuluCard() {
+async function placeImageOnCard(pane: PaneId) {
+  const cardDir = state[pane].cardDir ?? (await pickFile("Zulu card that should receive the image", true));
+  if (!cardDir) return;
+  const image = await pickFile("ASR disk image to put on the card", false, [
+    { name: "ASR disk image", extensions: ["img", "iso", "ede"] },
+  ]);
+  if (!image) return;
+  const answer = await askSheet(
+    "Put the image on the card",
+    [
+      { name: "label", label: "Disk name", value: "LIBRARY" },
+      { name: "id", label: "HD id (0–7, not 3)", value: "0", type: "number" },
+    ],
+    "Continue",
+  );
+  if (!answer) return;
+  const id = Number(answer.id);
+  const label = (answer.label.trim() || "LIBRARY").slice(0, 12);
+  if (!Number.isInteger(id) || id < 0 || id > 7) {
+    setStatus("HD id is 0–7. SCSI id 3 is the sampler, so the card refuses it.", true);
+    return;
+  }
+  setStatus(`Putting ${image} on ${cardDir} as HD${id}…`);
+  try {
+    const row = await api.zuluPlaceHd(cardDir, image, id, label);
+    await loadZuluCard(pane, cardDir);
+    const layout = extentNote(row.contiguous);
+    const banks =
+      row.banks === 0
+        ? "No bank track used the previous disk name."
+        : `Updated ${row.banks} bank track${row.banks === 1 ? "" : "s"} that used the previous name.`;
+    const fixed = row.repaired
+      ? "The copy was not readable by the ASR, so its allocation table and folder pointers were repaired on the card (the source was not touched). "
+      : "";
+    setStatus(
+      `HD${row.scsi_id} is ${row.label}, device ${row.device_id}. ${fixed}${banks} ${layout} Wrote the ASR settings into zuluscsi.ini.`,
+    );
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+async function createZuluCard(pane: PaneId) {
   const cardDir = await pickFile("Folder or drive for the new Zulu card", true);
   if (!cardDir) return;
-  const id = Number(el<HTMLInputElement>("#hd-id").value);
-  const gib = Number(el<HTMLInputElement>("#size-gib").value) || 2;
-  const sizeBytes = Math.floor(gib * 1024 * 1024 * 1024);
-  const force = el<HTMLInputElement>("#force-large").checked;
+  const setup = await diskSetup("New Zulu card");
+  if (!setup) return;
+  const sizeBytes = Math.floor(setup.gib * 1024 * 1024 * 1024);
   setStatus(`Creating a Zulu card in ${cardDir}…`);
   try {
-    const row = await api.zuluCreateCard(cardDir, id, sizeBytes, force, diskLabel());
-    await loadZuluCard("right", row.path);
-    setStatus(`Created Zulu card ${row.path} with ${row.image} (${row.capacity_class})`);
+    const row = await api.zuluCreateCard(cardDir, setup.id, sizeBytes, setup.force, setup.label);
+    await loadZuluCard(pane, row.path);
+    setStatus(`Created Zulu card ${row.path} with ${row.image} (${row.capacity_class}). ${extentNote(row.contiguous)}`);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+type SheetField = { name: string; label: string; value?: string; type?: string };
+
+function extentNote(contiguous: boolean): string {
+  return contiguous
+    ? "The image is one contiguous extent."
+    : "The card file system would not give the image one contiguous extent, so reads may be slower.";
+}
+
+async function offerLayoutRepair(pane: PaneId, image: string) {
+  try {
+    const health = await api.volLayoutHealth(image);
+    if (health.readable) return;
+    if (pane === "left") {
+      setStatus(
+        "This disk is not readable by the ASR. Open it on the destination to repair it. The source is not changed.",
+        true,
+      );
+      return;
+    }
+    const answer = await askSheet(
+      "This disk is not readable by the ASR. Repair its allocation table and folder pointers here?",
+      [],
+      "Repair",
+    );
+    if (!answer) return;
+    await repairDisk(pane);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+async function repairDisk(pane: PaneId) {
+  const image = state[pane].imagePath;
+  if (!image || !requireWritableDisk(pane)) return;
+  try {
+    const row = await api.volRepairLayout(image);
+    await refreshPane(pane);
+    const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    const done = [
+      row.directories > 0 ? `cleaned ${plural(row.directories, "folder")}` : "",
+      row.relocated > 0 ? `moved ${plural(row.relocated, "file")} out of the allocation table` : "",
+      row.parents > 0 ? `fixed ${plural(row.parents, "folder pointer")}` : "",
+      row.junk_slots > 0 ? `cleared ${plural(row.junk_slots, "filler slot")}` : "",
+    ].filter(Boolean);
+    const health = await api.volLayoutHealth(image);
+    const verdict = health.readable
+      ? "The disk now passes the ASR layout check."
+      : "The disk still fails the layout check; do not use it yet.";
+    setStatus(`Repaired the disk: ${done.length ? done.join(", ") : "nothing needed changing"}. ${verdict}`, !health.readable);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+function askSheet(
+  title: string,
+  fields: SheetField[],
+  ok = "OK",
+  cancel = "Cancel",
+): Promise<Record<string, string> | null> {
+  const dialog = el<HTMLDialogElement>("#sheet");
+  el("#sheet-title").textContent = title;
+  const box = el("#sheet-fields");
+  box.innerHTML = "";
+  for (const field of fields) {
+    const label = document.createElement("label");
+    label.textContent = field.label;
+    const input = document.createElement("input");
+    input.name = field.name;
+    input.type = field.type ?? "text";
+    input.value = field.value ?? "";
+    label.appendChild(input);
+    box.appendChild(label);
+  }
+  el("#sheet-hint").textContent = "";
+  el("#sheet-ok").textContent = ok;
+  el("#sheet-cancel").textContent = cancel;
+  return new Promise((resolve) => {
+    const form = el<HTMLFormElement>("#sheet-form");
+    let settled = false;
+    const finish = (value: Record<string, string> | null) => {
+      if (settled) return;
+      settled = true;
+      form.removeEventListener("submit", onSubmit);
+      dialog.removeEventListener("close", onClose);
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+    const onSubmit = (ev: Event) => {
+      ev.preventDefault();
+      const data = new FormData(form);
+      const record: Record<string, string> = {};
+      for (const field of fields) record[field.name] = String(data.get(field.name) ?? "");
+      finish(record);
+    };
+    const onClose = () => finish(null);
+    form.addEventListener("submit", onSubmit);
+    dialog.addEventListener("close", onClose);
+    el("#sheet-cancel").onclick = () => dialog.close();
+    dialog.showModal();
+  });
+}
+
+function bindPressMenu(node: HTMLElement, open: (x: number, y: number) => void) {
+  let timer: number | null = null;
+  let x = 0;
+  let y = 0;
+  const cancel = () => {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+  };
+  node.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    x = ev.clientX;
+    y = ev.clientY;
+    timer = window.setTimeout(() => {
+      timer = null;
+      open(x, y);
+    }, 500);
+  });
+  node.addEventListener("pointerup", cancel);
+  node.addEventListener("pointerleave", cancel);
+  node.addEventListener("pointermove", (ev) => {
+    if (Math.hypot(ev.clientX - x, ev.clientY - y) > 8) cancel();
+  });
+}
+
+function hideMenu() {
+  el("#menu").hidden = true;
+}
+
+function openMenu(_pane: PaneId, x: number, y: number, commands: { label: string; run: () => void | Promise<void> }[]) {
+  const menu = el<HTMLElement>("#menu");
+  menu.innerHTML = "";
+  for (const command of commands) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.role = "menuitem";
+    button.textContent = command.label;
+    button.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      hideMenu();
+      void command.run();
+    });
+    menu.appendChild(button);
+  }
+  menu.hidden = commands.length === 0;
+  menu.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 48))}px`;
+}
+
+function volumeCommands(pane: PaneId): { label: string; run: () => void | Promise<void> }[] {
+  const p = state[pane];
+  const cmds: { label: string; run: () => void | Promise<void> }[] = [
+    { label: "Open image…", run: () => openImageOnPane(pane) },
+    { label: "Open folder…", run: () => openFolderOnPane(pane) },
+    { label: "Open Zulu card…", run: () => openZuluCard(pane) },
+    { label: "Format new image…", run: () => formatImage(pane) },
+    { label: "New Zulu card…", run: () => createZuluCard(pane) },
+  ];
+  for (const image of p.zuluImages) {
+    cmds.push({
+      label: image.text,
+      run: () => onZuluPickChange(pane, image.path, image.id),
+    });
+  }
+  if (p.imagePath && pane === "right") {
+    cmds.push(
+      { label: "Set label", run: () => setDiskIdentity(pane) },
+      { label: "Sort by name", run: () => sortPane(pane) },
+      { label: "New folder", run: () => newFolder(pane) },
+      { label: "Install OS…", run: () => installOsOnPane(pane) },
+      { label: "Repair disk", run: () => repairDisk(pane) },
+      { label: "Put image on card…", run: () => placeImageOnCard(pane) },
+      { label: "Create HD on card…", run: () => createHdOnCard(pane) },
+    );
+    if (p.dirPath.length === 0 && p.selectedIndexes.length === 1) {
+      cmds.push({ label: "Set root slot 5", run: () => setSlot5On(pane) });
+    }
+  }
+  return cmds;
+}
+
+let sheetDismissed = false;
+
+function notePending(pane: PaneId, moves: SlotMove[]) {
+  if (moves.length === 0) return;
+  const p = state[pane];
+  p.pending.push(...moves);
+  p.pendingHold = false;
+  if (p.pendingTimer !== null) window.clearTimeout(p.pendingTimer);
+  const dialog = el<HTMLDialogElement>("#sheet");
+  if (dialog.open) {
+    sheetDismissed = true;
+    dialog.close();
+  }
+  p.pendingTimer = window.setTimeout(() => {
+    p.pendingTimer = null;
+    if (!p.pendingHold && p.pending.length > 0) void promptBanks(pane);
+  }, 700);
+  renderDiskHead(pane);
+}
+
+async function promptBanks(pane: PaneId) {
+  const p = state[pane];
+  const count = p.pending.length;
+  const name = p.facts?.label ?? "This disk";
+  const update = await askSheet(
+    `${name} · ${count} file${count === 1 ? "" : "s"} moved. Update the banks on this disk?`,
+    [],
+    "Update banks",
+    "Later",
+  );
+  if (sheetDismissed) {
+    sheetDismissed = false;
+    return;
+  }
+  if (update) await applyPending(pane);
+  else {
+    p.pendingHold = true;
+    renderDiskHead(pane);
+  }
+}
+
+async function applyPending(pane: PaneId) {
+  const p = state[pane];
+  if (!p.imagePath || p.pending.length === 0) return;
+  const n = await api.volApplySlots(p.imagePath, p.pending);
+  p.pending = [];
+  p.pendingHold = false;
+  renderDiskHead(pane);
+  setStatus(`Updated ${n} bank track${n === 1 ? "" : "s"}.`);
+}
+
+async function leaveDisk(pane: PaneId) {
+  const p = state[pane];
+  if (p.pendingTimer !== null) {
+    window.clearTimeout(p.pendingTimer);
+    p.pendingTimer = null;
+  }
+  if (p.pending.length === 0) return;
+  const update = await askSheet(
+    "The banks on this disk still use the old file order. Update them before leaving?",
+    [],
+    "Update banks",
+    "Later",
+  );
+  if (update) await applyPending(pane);
+  else {
+    p.pending = [];
+    p.pendingHold = false;
+  }
+}
+
+async function onDropRow(pane: PaneId, index: number, fileType: string, name: string, ev: DragEvent) {
+  const raw = ev.dataTransfer?.getData("application/x-ensiq");
+  if (!raw) return;
+  const drag = JSON.parse(raw) as {
+    pane: PaneId;
+    dirPath?: string[];
+    indexes?: number[];
+    image?: string | null;
+    paths?: string[];
+  };
+  if (pane === "left") {
+    setStatus("The source disk is read-only.", true);
+    return;
+  }
+  const p = state[pane];
+  const sameList =
+    drag.indexes &&
+    drag.pane === pane &&
+    drag.image === p.imagePath &&
+    JSON.stringify(drag.dirPath ?? []) === JSON.stringify(p.dirPath);
+  try {
+    if (sameList && drag.indexes) {
+      if (fileType === "os" && index === 0 && p.dirPath.length === 0) return;
+      if (fileType === "dir") {
+        await api.volMove(p.imagePath!, p.dirPath, drag.indexes, name);
+        await refreshPane(pane);
+        setStatus(`Moved into ${name}. Banks on this disk follow the files.`);
+        return;
+      }
+      const from = drag.indexes[0];
+      if (from === undefined || from === index || !p.imagePath) return;
+      const moves = await api.volReorder(p.imagePath, p.dirPath, from, index);
+      notePending(pane, moves);
+      await refreshPane(pane);
+      return;
+    }
+    if (drag.paths && drag.pane) {
+      state[drag.pane].selectedPaths = drag.paths;
+    }
+    if (drag.indexes && drag.pane) {
+      state[drag.pane].selectedIndexes = drag.indexes;
+    }
+    if (fileType === "dir" && p.imagePath) {
+      const destDir = [...p.dirPath, name];
+      const src = state[drag.pane];
+      if (src.imagePath && drag.indexes) {
+        await api.volCopyMany({
+          src: src.imagePath,
+          dst: p.imagePath,
+          indexes: drag.indexes,
+          srcDirPath: drag.dirPath ?? src.dirPath,
+          dstDirPath: destDir,
+          folderDepth: destDir.length,
+          rewriteBanks: true,
+        });
+        if (ev.altKey && drag.pane !== "left") {
+          await api.volRemove(src.imagePath, drag.dirPath ?? src.dirPath, drag.indexes);
+        }
+        await refreshPane(pane);
+        if (ev.altKey && drag.pane !== "left") await refreshPane(drag.pane);
+        return;
+      }
+    }
+    await copySelection(drag.pane, ev.altKey);
   } catch (e) {
     setStatus(String(e), true);
   }
 }
 
 function wirePane(pane: PaneId) {
-  el(`#open-file-${pane}`).addEventListener("click", () => openImageOnPane(pane));
-  el(`#open-folder-${pane}`).addEventListener("click", () => openFolderOnPane(pane));
-  el(`#sort-${pane}`).addEventListener("click", () => sortPane(pane));
-  el(`#remove-${pane}`).addEventListener("click", () => removeFromPane(pane));
-  el(`#bank-${pane}`).addEventListener("click", () => showBankPaths(pane));
-  el(`#fix-labels-${pane}`).addEventListener("click", () => resetBanks(pane));
-  el(`#identity-${pane}`).addEventListener("click", () => setDiskIdentity(pane));
-  el(`#mkdir-${pane}`).addEventListener("click", () => newFolder(pane));
-  el(`#move-${pane}`).addEventListener("click", () => moveIntoFolder(pane));
-  el(`#open-card-${pane}`).addEventListener("click", () => openZuluCard(pane));
-  el(`#zulu-pick-${pane}`).addEventListener("change", () => onZuluPickChange(pane));
-  el(`#set-slot5-${pane}`).addEventListener("click", () => setSlot5On(pane));
+  const root = el<HTMLElement>(`#pane-${pane}`);
+  root.addEventListener("dragover", (ev) => ev.preventDefault());
+  root.addEventListener("drop", (ev) => {
+    if ((ev.target as HTMLElement).closest("tr")) return;
+    ev.preventDefault();
+    const raw = ev.dataTransfer?.getData("application/x-ensiq");
+    if (!raw) return;
+    const drag = JSON.parse(raw) as { pane: PaneId; paths?: string[]; indexes?: number[] };
+    if (drag.pane === pane) return;
+    if (drag.paths) state[drag.pane].selectedPaths = drag.paths;
+    if (drag.indexes) state[drag.pane].selectedIndexes = drag.indexes;
+    void copySelection(drag.pane, ev.altKey);
+  });
+  el(`#volume-${pane}`).addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    openMenu(pane, rect.left, rect.bottom, volumeCommands(pane));
+  });
+  el(`#pending-${pane}`).addEventListener("click", () => void promptBanks(pane));
 }
 
 window.addEventListener("DOMContentLoaded", () => {
   wirePane("left");
   wirePane("right");
-  el("#copy-btn").addEventListener("click", () => copyLeftToRight());
-  el("#format-btn").addEventListener("click", () => formatDest());
-  el("#install-os-btn").addEventListener("click", () => installOsOnOpenDrive());
-  el("#create-hd-btn").addEventListener("click", () => createHdOnCard());
-  el("#create-card-btn").addEventListener("click", () => createZuluCard());
-  el("#size-gib").addEventListener("input", () => previewCapacity());
-  previewCapacity();
+  el("#show-left").addEventListener("click", () => {
+    document.body.classList.remove("show-right");
+    el("#show-left").setAttribute("aria-selected", "true");
+    el("#show-right").setAttribute("aria-selected", "false");
+  });
+  el("#show-right").addEventListener("click", () => {
+    document.body.classList.add("show-right");
+    el("#show-left").setAttribute("aria-selected", "false");
+    el("#show-right").setAttribute("aria-selected", "true");
+  });
+  document.addEventListener("click", (ev) => {
+    if (!(ev.target as HTMLElement).closest("#menu")) hideMenu();
+  });
   renderPane("left");
   renderPane("right");
 });

@@ -127,28 +127,15 @@ fn parse_zulu_image_name(name: &str) -> Option<ParsedName> {
         return None;
     };
 
+    // Firmware 24.05.17 reads exactly one character after the prefix as the SCSI id,
+    // so `HD01.img` is id 0 and `HD12.img` is id 1.
     let rest = &stem[prefix..];
-    let mut digits_end = 0;
-    for (i, ch) in rest.char_indices() {
-        if ch.is_ascii_digit() {
-            digits_end = i + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if digits_end == 0 {
-        return None;
-    }
-    let id: u8 = rest[..digits_end].parse().ok()?;
-    let label_hint = if rest.len() > digits_end && rest.as_bytes()[digits_end] == b'-' {
-        let label = &rest[digits_end + 1..];
-        if label.is_empty() {
-            None
-        } else {
-            Some(label.to_string())
-        }
-    } else {
-        None
+    let first = rest.chars().next()?;
+    let id = first.to_digit(10)? as u8;
+    let after = &rest[first.len_utf8()..];
+    let label_hint = match after.strip_prefix('-') {
+        Some(label) if !label.is_empty() => Some(label.to_string()),
+        _ => None,
     };
 
     Some(ParsedName {

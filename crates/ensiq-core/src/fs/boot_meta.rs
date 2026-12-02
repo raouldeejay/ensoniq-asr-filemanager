@@ -116,9 +116,10 @@ impl Volume {
         let has_root_os = root
             .entries
             .iter()
-            .any(|e| e.file_type == FileType::OperatingSystem);
+            .any(|e| e.file_type.is_operating_system());
 
-        let os_present = has_sig || has_root_os;
+        // The `OS` mark sits on every formatted volume; only an OS file counts.
+        let os_present = has_root_os;
 
         let mut root_slot5 = self.entry_at(DirId::ROOT, ROOT_PRESENTATION_SLOT).ok();
         if let Some(ref mut e) = root_slot5 {

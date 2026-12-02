@@ -1,4 +1,4 @@
-# Ensiq desktop (Tauri 2)
+# Ensoniq File Manager (Tauri 2)
 
 Dual-pane shell over `ensiq-core` — same operations as the `ensiq` CLI.
 

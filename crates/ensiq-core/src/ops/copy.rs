@@ -62,9 +62,28 @@ pub fn copy_entry(
     let payload_blocks = entry.size_blocks;
     dst.ensure_writable()?;
     let first = dst.allocate_contiguous(payload_blocks)?;
+    let result = write_copy(src, &entry, dst, dst_dir, dst_name, &opts, first);
+    if result.is_err() {
+        // Give the reserved blocks back; nothing points at them.
+        let _ = dst.free_block_run(first, payload_blocks);
+    }
+    result
+}
+
+fn write_copy(
+    src: &Volume,
+    entry: &DirEntry,
+    dst: &mut Volume,
+    dst_dir: DirId,
+    dst_name: &EnsoniqName,
+    opts: &CopyOpts,
+    first: u32,
+) -> Result<u8, CopyError> {
+    let payload_blocks = entry.size_blocks;
+    dst.ensure_run_writable(first, payload_blocks)?;
 
     let mut block_buf = [0u8; BLOCK_SIZE as usize];
-    let cont = contiguous_count(&entry);
+    let cont = contiguous_count(entry);
     let mut blocks_written = 0u32;
 
     for i in 0..cont {
@@ -78,7 +97,6 @@ pub fn copy_entry(
             }
         }
         dst.write_block_into(first + blocks_written, &block_buf)?;
-        dst.write_fat_entry(first + blocks_written, 1)?;
         blocks_written += 1;
     }
 
@@ -92,7 +110,6 @@ pub fn copy_entry(
             }
             src.read_block_into(fat_val, &mut block_buf)?;
             dst.write_block_into(first + blocks_written, &block_buf)?;
-            dst.write_fat_entry(first + blocks_written, 1)?;
             blocks_written += 1;
             if blocks_written >= payload_blocks {
                 break;
@@ -111,6 +128,7 @@ pub fn copy_entry(
         is_presentation_slot: false,
     };
 
+    dst.link_run(first, blocks_written)?;
     let slot = dst.find_empty_slot(dst_dir, dst_dir != DirId::ROOT)?;
     copied.index = slot;
     dst.write_dir_entry(dst_dir, slot, &copied)?;

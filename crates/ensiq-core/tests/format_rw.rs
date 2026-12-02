@@ -37,6 +37,14 @@ fn write_minimal_efe(path: &Path, name: &str, file_type: u8, payload_tag: u32, b
 }
 
 #[test]
+fn test_format_reserves_one_extent_when_the_disk_allows_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img = dir.path().join("new.img");
+    let report = format_asr_image(&img, 256 * 1024, &EnsoniqName::new("LIBRARY"), Force::NO).expect("format");
+    assert!(report.contiguous);
+}
+
+#[test]
 fn test_format_asr_image_lists_empty_root() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("fresh.asr.img");

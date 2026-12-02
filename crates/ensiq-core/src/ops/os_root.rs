@@ -1,6 +1,7 @@
 //! Install user-supplied ASR OS onto a volume root.
 
-use crate::{DirEntry, DirId, EnsoniqName, FileType, Volume, VolumeError, BLOCK_SIZE};
+use crate::fs::StagedFile;
+use crate::{DirEntry, DirId, EnsoniqName, Volume, VolumeError, BLOCK_SIZE};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -36,30 +37,9 @@ pub fn install_os_on_root(vol: &mut Volume, os_source: &Path) -> Result<(), OsIn
 }
 
 fn install_from_efa(vol: &mut Volume, path: &Path) -> Result<(), OsInstallError> {
-    let listing = vol.read_dir(DirId::ROOT)?;
-    let os_name = if listing.entries.iter().any(|e| e.file_type == FileType::OperatingSystem) {
-        listing
-            .entries
-            .iter()
-            .find(|e| e.file_type == FileType::OperatingSystem)
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| EnsoniqName::new("ASR-OS"))
-    } else {
-        EnsoniqName::new("ASR-OS")
-    };
-
-    for e in listing
-        .entries
-        .iter()
-        .filter(|e| e.file_type == FileType::OperatingSystem)
-    {
-        vol.clear_dir_slot(DirId::ROOT, e.index)?;
-    }
-
-    let slot = vol.put_efe(DirId::ROOT, &os_name, path)?;
-    if slot != 0 {
-        vol.swap_root_slots(0, slot)?;
-    }
+    let name = existing_os_name(vol)?;
+    let staged = vol.stage_efe(path)?;
+    swap_in_os(vol, staged, name)?;
 
     let disk_rom = parse_os_versions_from_source_name(path);
     vol.write_os_block_meta(disk_rom.0, disk_rom.1, true)?;
@@ -72,7 +52,7 @@ fn install_from_volume(vol: &mut Volume, path: &Path) -> Result<(), OsInstallErr
     let os_entry = listing
         .entries
         .iter()
-        .find(|e| e.file_type == FileType::OperatingSystem)
+        .find(|e| e.file_type.is_operating_system())
         .ok_or(OsInstallError::NoOsOnSource)?;
 
     let mut os_block = [0u8; BLOCK_SIZE as usize];
@@ -89,39 +69,93 @@ fn install_from_volume(vol: &mut Volume, path: &Path) -> Result<(), OsInstallErr
         None
     };
 
-    for e in vol.read_dir(DirId::ROOT)?.entries {
-        if e.file_type == FileType::OperatingSystem {
-            vol.clear_dir_slot(DirId::ROOT, e.index)?;
-        }
-    }
-
-    copy_os_payload(vol, &donor, os_entry)?;
+    let staged = stage_donor_os(vol, &donor, os_entry)?;
+    swap_in_os(vol, staged, os_entry.name.clone())?;
 
     vol.write_os_block_meta(disk_ver, rom_ver, true)?;
     Ok(())
 }
 
-fn copy_os_payload(vol: &mut Volume, donor: &Volume, entry: &DirEntry) -> Result<(), OsInstallError> {
+fn existing_os_name(vol: &Volume) -> Result<EnsoniqName, VolumeError> {
+    Ok(vol
+        .read_dir(DirId::ROOT)?
+        .entries
+        .iter()
+        .find(|e| e.file_type.is_operating_system())
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| EnsoniqName::new("ASR-OS")))
+}
+
+/// Write the donor's OS into free blocks. The OS already on the disk stays where it is.
+fn stage_donor_os(
+    vol: &mut Volume,
+    donor: &Volume,
+    entry: &DirEntry,
+) -> Result<StagedFile, OsInstallError> {
     let blocks = entry.size_blocks;
     let first = vol.allocate_contiguous(blocks)?;
-    let mut block = [0u8; BLOCK_SIZE as usize];
-    for i in 0..blocks {
-        donor.read_block_into(entry.first_block + i, &mut block)?;
-        vol.write_block_into(first + i, &block)?;
-        vol.write_fat_entry(first + i, 1)?;
-    }
-
-    let slot = vol.find_empty_slot(DirId::ROOT, false)?;
-    let new_entry = DirEntry {
-        name: entry.name.clone(),
-        file_type: FileType::OperatingSystem,
-        index: slot,
-        size_blocks: blocks,
-        contiguous_blocks: blocks,
+    let staged = StagedFile {
         first_block: first,
+        blocks,
+        file_type: entry.file_type,
+    };
+    let written = (|| -> Result<(), OsInstallError> {
+        vol.ensure_run_writable(first, blocks)?;
+        let mut block = [0u8; BLOCK_SIZE as usize];
+        for i in 0..blocks {
+            donor.read_block_into(entry.first_block + i, &mut block)?;
+            vol.write_block_into(first + i, &block)?;
+        }
+        vol.link_run(first, blocks)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        vol.discard_staged(&staged)?;
+        return Err(e);
+    }
+    Ok(staged)
+}
+
+/// Point the OS entry at the staged data, then free what the old OS entries held.
+/// The new data exists before the old entry is touched, so a failure leaves the old OS.
+fn swap_in_os(vol: &mut Volume, staged: StagedFile, name: EnsoniqName) -> Result<(), OsInstallError> {
+    let old: Vec<DirEntry> = vol
+        .read_dir(DirId::ROOT)?
+        .entries
+        .into_iter()
+        .filter(|e| e.file_type.is_operating_system())
+        .collect();
+
+    let slot = match old.first() {
+        Some(entry) => entry.index,
+        None => match vol.find_empty_slot(DirId::ROOT, false) {
+            Ok(slot) => slot,
+            Err(e) => {
+                vol.discard_staged(&staged)?;
+                return Err(e.into());
+            }
+        },
+    };
+    let entry = DirEntry {
+        name,
+        file_type: staged.file_type,
+        index: slot,
+        size_blocks: staged.blocks,
+        contiguous_blocks: staged.blocks,
+        first_block: staged.first_block,
         is_presentation_slot: false,
     };
-    vol.write_dir_entry(DirId::ROOT, slot, &new_entry)?;
+    vol.write_dir_entry(DirId::ROOT, slot, &entry)?;
+
+    for previous in &old {
+        if previous.index != slot {
+            vol.clear_dir_slot(DirId::ROOT, previous.index)?;
+        }
+        // Only a single run can be freed safely; anything else stays marked as used.
+        if previous.size_blocks > 0 && previous.contiguous_blocks == previous.size_blocks {
+            vol.free_block_run(previous.first_block, previous.size_blocks)?;
+        }
+    }
     if slot != 0 {
         vol.swap_root_slots(0, slot)?;
     }

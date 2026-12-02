@@ -3,18 +3,28 @@
 use ensiq_core::{
     build_cross_volume_path_remap, copy_disk_entries, copy_entry, create_zulu_card_at, create_zulu_hd_image,
     export_zulu_card, format_asr_image, import_host_path, inspect_bank_paths, install_os_on_root,
-    move_disk_entries, place_root_slot5, remove_disk_entries, reset_banks_in_folder,
-    retarget_bank_labels, audit_zulu_images,
+    apply_slot_replacements, move_disk_entries,     place_asr_image_on_card, place_root_slot5, repair_directory,
+    inspect_layout, repair_layout,
+    remove_disk_entries, reorder_entry, reset_banks_in_folder, retarget_bank_labels,
+    retarget_banks_from_label, audit_zulu_images,
     sort_directory_by_name,
     open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
     FolderDepth,
     ASR_MAX_FOLDER_DEPTH,
     Force, MediaKind, OpenSource, PresentationRole, SourceWritePolicy, Volume, ZuluCard,
-    ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
+    ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES, LayoutWatch, SourceGuard,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// The image the user copies from. Every write command opens its target through this.
+static GUARD: SourceGuard = SourceGuard::new();
+
+#[tauri::command]
+pub fn vol_set_source(image: Option<String>) {
+    GUARD.set(image.as_deref().map(Path::new));
+}
 
 macro_rules! cmd {
     ($expr:expr) => {
@@ -61,10 +71,25 @@ pub fn zulu_list(card_dir: String) -> Result<Vec<ZuluImageRow>, String> {
 pub struct CreateHdRow {
     pub path: String,
     pub capacity_class: String,
+    pub contiguous: bool,
 }
 
 #[tauri::command]
-pub fn zulu_create_hd(
+pub async fn zulu_create_hd(
+    card_dir: String,
+    id: u8,
+    size: Option<u64>,
+    label: Option<String>,
+    allocate_only: Option<bool>,
+    seed_dirs: Option<bool>,
+    force: Option<bool>,
+) -> Result<CreateHdRow, String> {
+    tauri::async_runtime::spawn_blocking(move || zulu_create_hd_blocking(card_dir, id, size, label, allocate_only, seed_dirs, force))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn zulu_create_hd_blocking(
     card_dir: String,
     id: u8,
     size: Option<u64>,
@@ -93,6 +118,7 @@ pub fn zulu_create_hd(
             .display()
             .to_string(),
         capacity_class: capacity_class_str(report.capacity_class).to_string(),
+        contiguous: report.contiguous,
     })
 }
 
@@ -101,10 +127,23 @@ pub struct CreateCardRow {
     pub path: String,
     pub image: String,
     pub capacity_class: String,
+    pub contiguous: bool,
 }
 
 #[tauri::command]
-pub fn zulu_create_card(
+pub async fn zulu_create_card(
+    card_dir: String,
+    id: u8,
+    size: Option<u64>,
+    label: Option<String>,
+    force: Option<bool>,
+) -> Result<CreateCardRow, String> {
+    tauri::async_runtime::spawn_blocking(move || zulu_create_card_blocking(card_dir, id, size, label, force))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn zulu_create_card_blocking(
     card_dir: String,
     id: u8,
     size: Option<u64>,
@@ -125,6 +164,67 @@ pub fn zulu_create_card(
         path: card.display().to_string(),
         image: card.join(format!("HD{id}.img")).display().to_string(),
         capacity_class: capacity_class_str(report.capacity_class).to_string(),
+        contiguous: report.contiguous,
+    })
+}
+
+#[derive(Serialize)]
+pub struct PlaceHdRow {
+    pub path: String,
+    pub scsi_id: u8,
+    pub device_id: u8,
+    pub label: String,
+    pub banks: usize,
+    pub contiguous: bool,
+    pub repaired: bool,
+}
+
+#[tauri::command]
+pub async fn zulu_place_hd(
+    card_dir: String,
+    image: String,
+    id: u8,
+    label: Option<String>,
+) -> Result<PlaceHdRow, String> {
+    tauri::async_runtime::spawn_blocking(move || zulu_place_hd_blocking(card_dir, image, id, label))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn zulu_place_hd_blocking(
+    card_dir: String,
+    image: String,
+    id: u8,
+    label: Option<String>,
+) -> Result<PlaceHdRow, String> {
+    let card = Path::new(&card_dir);
+    let source = Path::new(&image);
+    if GUARD.is_source(&card.join(format!("HD{id}.img"))) {
+        return Err("That image is the source and is read-only.".into());
+    }
+    // Placing a file already on the card renames and rewrites it in place.
+    let same_folder = match (source.parent().and_then(|p| p.canonicalize().ok()), card.canonicalize().ok()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if GUARD.is_source(source) && same_folder {
+        return Err("The source is read-only; copy it to the card from another folder.".into());
+    }
+    let report = place_asr_image_on_card(
+        Path::new(&card_dir),
+        Path::new(&image),
+        id,
+        label.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(PlaceHdRow {
+        path: report.path.display().to_string(),
+        scsi_id: report.scsi_id,
+        device_id: report.device_id,
+        label: report.label,
+        banks: report.banks,
+        contiguous: report.contiguous,
+        repaired: report.repaired,
     })
 }
 
@@ -210,7 +310,8 @@ pub fn vol_cp(
     rewrite_banks: bool,
 ) -> Result<CpRow, String> {
     let src_vol = cmd!(Volume::open(Path::new(&src)))?;
-    let mut dst_vol = cmd!(Volume::open_rw(Path::new(&dst)))?;
+    let mut dst_vol = cmd!(GUARD.open_rw(Path::new(&dst)))?;
+    let watch = LayoutWatch::start(&dst_vol);
     let src_id = if let Some(parts) = src_dir_path {
         resolve_dir_path(&src_vol, &parts)?
     } else {
@@ -240,6 +341,7 @@ pub fn vol_cp(
         opts,
     )
     .map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&dst_vol))?;
     Ok(CpRow {
         dst_index: new_index,
         name,
@@ -251,15 +353,30 @@ pub struct FormatRow {
     pub path: String,
     pub size: u64,
     pub capacity_class: String,
+    pub contiguous: bool,
 }
 
 #[tauri::command]
-pub fn vol_format(
+pub async fn vol_format(
     path: String,
     size: Option<u64>,
     label: Option<String>,
     force: Option<bool>,
 ) -> Result<FormatRow, String> {
+    tauri::async_runtime::spawn_blocking(move || vol_format_blocking(path, size, label, force))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+fn vol_format_blocking(
+    path: String,
+    size: Option<u64>,
+    label: Option<String>,
+    force: Option<bool>,
+) -> Result<FormatRow, String> {
+    if GUARD.is_source(Path::new(&path)) {
+        return Err("That image is the source and is read-only.".into());
+    }
     let size = size.unwrap_or(DEFAULT_FORMAT_SIZE_BYTES);
     let label = label.unwrap_or_else(|| "VOLUME".into());
     let report = format_asr_image(
@@ -273,13 +390,78 @@ pub fn vol_format(
         path,
         size,
         capacity_class: capacity_class_str(report.capacity_class).to_string(),
+        contiguous: report.contiguous,
+    })
+}
+
+#[derive(Serialize)]
+pub struct DirectoryRepairRow {
+    pub parents: usize,
+    pub junk_slots: usize,
+}
+
+#[derive(Serialize)]
+pub struct LayoutHealthRow {
+    pub readable: bool,
+    pub size_missing: bool,
+    pub directory_mark_missing: bool,
+    pub fat_mark_missing: bool,
+    pub files_inside_table: bool,
+    pub broken_chains: u32,
+    pub bad_parents: u32,
+}
+
+#[tauri::command]
+pub fn vol_layout_health(image: String) -> Result<LayoutHealthRow, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let health = inspect_layout(&vol).map_err(|e| e.to_string())?;
+    Ok(LayoutHealthRow {
+        readable: health.readable,
+        size_missing: health.size_missing,
+        directory_mark_missing: health.directory_mark_missing,
+        fat_mark_missing: health.fat_mark_missing,
+        files_inside_table: health.files_inside_table,
+        broken_chains: health.broken_chains,
+        bad_parents: health.bad_parents,
+    })
+}
+
+#[derive(Serialize)]
+pub struct LayoutRepairRow {
+    pub relocated: u32,
+    pub parents: usize,
+    pub junk_slots: usize,
+    pub directories: usize,
+}
+
+#[tauri::command]
+pub fn vol_repair_layout(image: String) -> Result<LayoutRepairRow, String> {
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let report = repair_layout(&mut vol).map_err(|e| e.to_string())?;
+    Ok(LayoutRepairRow {
+        relocated: report.relocated,
+        parents: report.parents,
+        junk_slots: report.junk_slots,
+        directories: report.directories,
+    })
+}
+
+#[tauri::command]
+pub fn vol_repair_directory(image: String) -> Result<DirectoryRepairRow, String> {
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let report = repair_directory(&mut vol).map_err(|e| e.to_string())?;
+    Ok(DirectoryRepairRow {
+        parents: report.parents,
+        junk_slots: report.junk_slots,
     })
 }
 
 #[tauri::command]
 pub fn install_os(volume: String, os_source: String) -> Result<(), String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&volume)))?;
-    install_os_on_root(&mut vol, Path::new(&os_source)).map_err(|e| e.to_string())
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&volume)))?;
+    let watch = LayoutWatch::start(&vol);
+    install_os_on_root(&mut vol, Path::new(&os_source)).map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))
 }
 
 #[derive(Serialize)]
@@ -302,7 +484,7 @@ pub fn boot_meta(image: String) -> Result<BootMetaRow, String> {
 
 #[tauri::command]
 pub fn set_slot5(image: String, index: u8) -> Result<BootMetaRow, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
     place_root_slot5(&mut vol, index).map_err(|e| e.to_string())?;
     let meta = vol.boot_meta().map_err(|e| e.to_string())?;
     Ok(boot_meta_row(&meta))
@@ -598,7 +780,8 @@ pub fn vol_import(
     sources: Vec<String>,
     folder_depth: u8,
 ) -> Result<TransferRow, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&volume)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&volume)))?;
+    let watch = LayoutWatch::start(&vol);
     let dir = resolve_dir_path(&vol, &dir_path)?;
     let mut combined = ensiq_core::TransferReport {
         copied: 0,
@@ -616,6 +799,7 @@ pub fn vol_import(
         combined.copied += report.copied;
         combined.notes.extend(report.notes);
     }
+    cmd!(watch.finish(&vol))?;
     Ok(transfer_row(combined))
 }
 
@@ -630,7 +814,8 @@ pub fn vol_copy_many(
     rewrite_banks: bool,
 ) -> Result<TransferRow, String> {
     let src_vol = cmd!(Volume::open(Path::new(&src)))?;
-    let mut dst_vol = cmd!(Volume::open_rw(Path::new(&dst)))?;
+    let mut dst_vol = cmd!(GUARD.open_rw(Path::new(&dst)))?;
+    let watch = LayoutWatch::start(&dst_vol);
     let (src_id, src_chain) = resolve_chain(&src_vol, &src_dir_path)?;
     let (dst_id, dst_chain) = resolve_chain(&dst_vol, &dst_dir_path)?;
     let path_remap = if rewrite_banks {
@@ -657,6 +842,7 @@ pub fn vol_copy_many(
         opts,
     )
     .map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&dst_vol))?;
     Ok(transfer_row(report))
 }
 
@@ -750,7 +936,7 @@ pub fn vol_fix_bank_labels(
     dir_path: Vec<String>,
     indexes: Vec<u8>,
 ) -> Result<usize, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
     let dir = resolve_dir_path(&vol, &dir_path)?;
     let indexes = if indexes.is_empty() {
         vol.read_dir(dir)
@@ -768,10 +954,12 @@ pub fn vol_fix_bank_labels(
 
 #[tauri::command]
 pub fn vol_mkdir(image: String, dir_path: Vec<String>, name: String) -> Result<String, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let watch = LayoutWatch::start(&vol);
     let dir = resolve_dir_path(&vol, &dir_path)?;
     let name = folder_name(&name)?;
     vol.create_dir(dir, &name).map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))?;
     Ok(name.to_string())
 }
 
@@ -788,7 +976,8 @@ pub fn vol_move(
     indexes: Vec<u8>,
     folder: String,
 ) -> Result<MoveRow, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let watch = LayoutWatch::start(&vol);
     let (src, src_chain) = resolve_chain(&vol, &dir_path)?;
     let name = folder_name(&folder)?;
     let listing = vol.read_dir(src).map_err(|e| e.to_string())?;
@@ -823,6 +1012,7 @@ pub fn vol_move(
     dst_chain.push(dst_slot);
     let moved = move_disk_entries(&mut vol, src, &src_chain, &moving, dst, &dst_chain)
         .map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))?;
     Ok(MoveRow {
         moved,
         folder: name.to_string(),
@@ -831,22 +1021,96 @@ pub fn vol_move(
 
 #[tauri::command]
 pub fn vol_remove(image: String, dir_path: Vec<String>, indexes: Vec<u8>) -> Result<(), String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let watch = LayoutWatch::start(&vol);
     let dir = resolve_dir_path(&vol, &dir_path)?;
-    remove_disk_entries(&mut vol, dir, &indexes).map_err(|e| e.to_string())
+    remove_disk_entries(&mut vol, dir, &indexes).map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))
+}
+
+#[derive(Serialize)]
+pub struct VolFactsRow {
+    pub label: String,
+    pub device_id: u8,
+    pub size_bytes: u64,
+    pub free_bytes: u64,
+    pub os_present: bool,
+    pub disk_os_version: Option<(u8, u8)>,
+    pub rom_os_version: Option<(u8, u8)>,
+}
+
+#[tauri::command]
+pub fn vol_facts(image: String) -> Result<VolFactsRow, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let facts = vol.disk_facts().map_err(|e| e.to_string())?;
+    let id = vol.identity().map_err(|e| e.to_string())?;
+    let meta = vol.boot_meta().map_err(|e| e.to_string())?;
+    Ok(VolFactsRow {
+        label: disk_label7(&id.volume_label),
+        device_id: id.device_id,
+        size_bytes: facts.size_bytes,
+        free_bytes: facts.free_blocks as u64 * 512,
+        os_present: meta.os_present,
+        disk_os_version: meta.disk_os_version,
+        rom_os_version: meta.rom_os_version,
+    })
+}
+
+#[derive(Serialize)]
+pub struct SlotMoveRow {
+    pub from: Vec<u8>,
+    pub to: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+pub struct SlotMoveIn {
+    pub from: Vec<u8>,
+    pub to: Vec<u8>,
+}
+
+#[tauri::command]
+pub fn vol_reorder(
+    image: String,
+    dir_path: Vec<String>,
+    from_index: u8,
+    before_index: u8,
+) -> Result<Vec<SlotMoveRow>, String> {
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let watch = LayoutWatch::start(&vol);
+    let (dir, chain) = resolve_chain(&vol, &dir_path)?;
+    let moves = reorder_entry(&mut vol, dir, &chain, from_index, before_index)
+        .map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))?;
+    Ok(moves
+        .into_iter()
+        .map(|(from, to)| SlotMoveRow { from, to })
+        .collect())
+}
+
+#[tauri::command]
+pub fn vol_apply_slots(image: String, moves: Vec<SlotMoveIn>) -> Result<usize, String> {
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = moves.into_iter().map(|m| (m.from, m.to)).collect();
+    let watch = LayoutWatch::start(&vol);
+    let applied = apply_slot_replacements(&mut vol, &pairs).map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))?;
+    Ok(applied)
 }
 
 #[tauri::command]
 pub fn vol_sort(image: String, dir_path: Vec<String>) -> Result<(), String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
     let (dir, chain) = resolve_chain(&vol, &dir_path)?;
-    sort_directory_by_name(&mut vol, dir, &chain).map_err(|e| e.to_string())
+    let watch = LayoutWatch::start(&vol);
+    sort_directory_by_name(&mut vol, dir, &chain).map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))
 }
 
 #[derive(Serialize)]
 pub struct IdentityRow {
     pub device_id: u8,
     pub label: String,
+    pub banks: usize,
 }
 
 #[tauri::command]
@@ -856,6 +1120,7 @@ pub fn vol_identity(image: String) -> Result<IdentityRow, String> {
     Ok(IdentityRow {
         device_id: id.device_id,
         label: disk_label7(&id.volume_label),
+        banks: 0,
     })
 }
 
@@ -873,12 +1138,16 @@ pub fn vol_set_identity(image: String, device_id: u8, label: String) -> Result<I
     let name = folder_name(&label)?;
     let stored: String = name.as_str().chars().take(7).collect();
     let stored_name = EnsoniqName::new(stored);
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
+    let previous = vol.identity().map_err(|e| e.to_string())?;
+    let previous_label = disk_label7(&previous.volume_label);
     vol.set_volume_identity(device_id, &stored_name)
         .map_err(|e| e.to_string())?;
+    let banks = retarget_banks_from_label(&mut vol, &previous_label).map_err(|e| e.to_string())?;
     Ok(IdentityRow {
         device_id,
         label: stored_name.to_string(),
+        banks,
     })
 }
 
@@ -896,7 +1165,7 @@ pub fn vol_reset_banks(
     dir_path: Vec<String>,
     override_labels: bool,
 ) -> Result<BankResetRow, String> {
-    let mut vol = cmd!(Volume::open_rw(Path::new(&image)))?;
+    let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
     let (dir, chain) = resolve_chain(&vol, &dir_path)?;
     let report =
         reset_banks_in_folder(&mut vol, dir, &chain, override_labels).map_err(|e| e.to_string())?;

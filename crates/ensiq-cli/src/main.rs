@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use ensiq_core::{
     build_cross_volume_path_remap, copy_entry, create_zulu_hd_image, export_zulu_card,
-    format_asr_image, install_os_on_root,
+    format_asr_image, install_os_on_root, repair_directory,
     open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
     Force, MediaKind, OpenSource, PresentationRole, SourceWritePolicy, Volume, ZuluCard,
     ZuluCreateOptions, DEFAULT_FORMAT_SIZE_BYTES,
@@ -116,6 +116,10 @@ enum VolCommands {
     InstallOs {
         volume: PathBuf,
         os_source: PathBuf,
+    },
+    /// Point folders back at their parents and clear filler slots.
+    RepairDirectory {
+        image: PathBuf,
     },
     /// Show OS block, versions, and root presentation slot #5.
     BootMeta {
@@ -409,6 +413,24 @@ fn run_vol(cli: &Cli, command: &VolCommands) -> Result<RunOutput, Box<dyn std::e
                 RunOutput::text_and_json(text, row)
             })
         }
+        VolCommands::RepairDirectory { image } => {
+            let mut vol = Volume::open_rw(&image)?;
+            let report = repair_directory(&mut vol)?;
+            let row = RepairDirectoryRow {
+                image: image.display().to_string(),
+                parents: report.parents,
+                junk_slots: report.junk_slots,
+            };
+            let text = format!(
+                "repaired {} up-pointers and cleared {} filler slots on {}\n",
+                row.parents, row.junk_slots, row.image
+            );
+            Ok(if cli.json {
+                RunOutput::json_only(row)
+            } else {
+                RunOutput::text_and_json(text, row)
+            })
+        }
         VolCommands::BootMeta { image } => {
             let vol = Volume::open(image)?;
             let meta = vol.boot_meta()?;
@@ -593,6 +615,13 @@ struct FormatRow {
     path: String,
     size: u64,
     capacity_class: String,
+}
+
+#[derive(Serialize)]
+struct RepairDirectoryRow {
+    image: String,
+    parents: usize,
+    junk_slots: usize,
 }
 
 #[derive(Serialize)]

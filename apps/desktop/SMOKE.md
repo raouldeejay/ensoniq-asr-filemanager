@@ -10,7 +10,7 @@ Environment: macOS on Intel (or Apple Silicon with Rosetta build if needed), Rus
 
 ## Dev run
 
-- [ ] `cd apps/desktop && npm run tauri dev` opens **Ensiq — ASR / ZuluSCSI** window
+- [ ] `cd apps/desktop && npm run tauri dev` opens an **Ensoniq File Manager** window
 - [ ] Status bar shows messages; no immediate panic in terminal
 
 ## Dual-pane browse

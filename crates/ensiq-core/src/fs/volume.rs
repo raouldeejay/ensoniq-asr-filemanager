@@ -18,7 +18,6 @@ const DEVICE_ID_OFF: u64 = 0x26;
 const DEVICE_ID_BLOCK: u32 = 1;
 const ROOT_DIR_BLOCKS: u32 = 2;
 const FAT_TRAILER: &[u8; 2] = b"FB";
-pub(crate) const RESERVED_BLOCKS: u32 = 6;
 pub(crate) const OS_BLOCK: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +50,14 @@ pub enum VolumeError {
     DuplicateName(EnsoniqName),
     #[error("image is not writable (wrapped or read-only source)")]
     NotWritable,
+    #[error("the file in slot {0} is stored in more than one piece; layout repair would break it")]
+    SplitFile(u8),
+    #[error("this disk is the source and is read-only; open it on the destination side to change it")]
+    ReadOnlySource,
+    #[error("the write finished but the disk no longer passes the layout check ({0}); use Repair disk")]
+    LayoutRegressed(String),
+    #[error("block {0} is in the header or allocation table, or already holds a file; refusing to write file data there")]
+    BlockNotFree(u32),
     #[error("EFE source too small or invalid header")]
     BadEfeSource,
 }
@@ -65,6 +72,21 @@ pub(crate) enum VolumeBacking {
 pub struct VolumeIdentity {
     pub device_id: u8,
     pub volume_label: [u8; 12],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskFacts {
+    pub total_blocks: u32,
+    pub free_blocks: u32,
+    pub size_bytes: u64,
+}
+
+/// File data written to free blocks that no directory entry points at yet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StagedFile {
+    pub first_block: u32,
+    pub blocks: u32,
+    pub file_type: super::dir::FileType,
 }
 
 /// An open raw Ensoniq (EPS/ASR-family) volume backed by a host file.
@@ -231,6 +253,18 @@ impl Volume {
     }
 
     /// SCSI device id (byte 29) and 12-character volume label (bytes 31–42 of block 1).
+    /// Image size and the free-block count stored in the OS block.
+    pub fn disk_facts(&self) -> Result<DiskFacts, VolumeError> {
+        let mut block = [0u8; BLOCK_SIZE as usize];
+        self.read_block_into(OS_BLOCK, &mut block)?;
+        let free_blocks = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+        Ok(DiskFacts {
+            total_blocks: (self.len / BLOCK_SIZE) as u32,
+            free_blocks,
+            size_bytes: self.len,
+        })
+    }
+
     pub fn identity(&self) -> Result<VolumeIdentity, VolumeError> {
         let mut b1 = [0u8; BLOCK_SIZE as usize];
         self.read_block_into(DEVICE_ID_BLOCK, &mut b1)?;
@@ -311,6 +345,31 @@ impl Volume {
             return Err(VolumeError::DuplicateName(name.clone()));
         }
 
+        let staged = self.stage_efe(src)?;
+        let slot = match self.find_empty_slot(dir, dir != DirId::ROOT) {
+            Ok(slot) => slot,
+            Err(e) => {
+                self.discard_staged(&staged)?;
+                return Err(e);
+            }
+        };
+        let entry = super::dir::DirEntry {
+            name: name.clone(),
+            file_type: staged.file_type,
+            index: slot,
+            size_blocks: staged.blocks,
+            contiguous_blocks: staged.blocks,
+            first_block: staged.first_block,
+            is_presentation_slot: false,
+        };
+        self.write_dir_entry(dir, slot, &entry)?;
+        Ok(slot)
+    }
+
+    /// Write a Giebler `.efe` payload into free blocks and chain it, without a directory
+    /// entry. Nothing that is already on the disk is touched.
+    pub(crate) fn stage_efe(&mut self, src: &Path) -> Result<StagedFile, VolumeError> {
+        self.ensure_writable()?;
         let file_len = std::fs::metadata(src)
             .map_err(VolumeError::Io)?
             .len();
@@ -330,25 +389,45 @@ impl Volume {
         }
 
         let first = self.allocate_contiguous(payload_blocks)?;
-        let mut block = [0u8; BLOCK_SIZE as usize];
-        for i in 0..payload_blocks {
-            src_file.read_exact(&mut block)?;
-            self.write_block_into(first + i, &block)?;
-            self.write_fat_entry(first + i, 1)?;
-        }
-
-        let slot = self.find_empty_slot(dir, dir != DirId::ROOT)?;
-        let entry = super::dir::DirEntry {
-            name: name.clone(),
-            file_type,
-            index: slot,
-            size_blocks: payload_blocks,
-            contiguous_blocks: payload_blocks,
+        let written = (|| -> Result<(), VolumeError> {
+            self.ensure_run_writable(first, payload_blocks)?;
+            let mut block = [0u8; BLOCK_SIZE as usize];
+            for i in 0..payload_blocks {
+                src_file.read_exact(&mut block)?;
+                self.write_block_into(first + i, &block)?;
+            }
+            self.link_run(first, payload_blocks)
+        })();
+        let staged = StagedFile {
             first_block: first,
-            is_presentation_slot: false,
+            blocks: payload_blocks,
+            file_type,
         };
-        self.write_dir_entry(dir, slot, &entry)?;
-        Ok(slot)
+        if let Err(e) = written {
+            self.discard_staged(&staged)?;
+            return Err(e);
+        }
+        Ok(staged)
+    }
+
+    /// Give back blocks of a staged file that never got a directory entry.
+    pub(crate) fn discard_staged(&mut self, staged: &StagedFile) -> Result<(), VolumeError> {
+        self.free_block_run(staged.first_block, staged.blocks)
+    }
+
+    /// File data may only go to blocks after the table whose table entry says free.
+    pub(crate) fn ensure_run_writable(&self, first: u32, count: u32) -> Result<(), VolumeError> {
+        let total = self.total_blocks();
+        let origin = super::format::first_file_block(total);
+        if first < origin || first.checked_add(count).map_or(true, |end| end > total) {
+            return Err(VolumeError::BlockNotFree(first));
+        }
+        for block in first..first + count {
+            if self.read_fat_entry(block)? != 0 {
+                return Err(VolumeError::BlockNotFree(block));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn image_len(&self) -> u64 {
@@ -503,16 +582,18 @@ impl Volume {
             file_type: super::dir::FileType::ParentLink,
             index: 0,
             size_blocks: 0,
-            contiguous_blocks: 0,
+            contiguous_blocks: 2,
             first_block: parent.0,
             is_presentation_slot: false,
         };
         let raw = super::dir::serialize_dir_entry(&parent_link);
         b0[..DIR_ENTRY_LEN].copy_from_slice(&raw);
         self.write_block_into(first, &b0)?;
-        let empty = [0u8; BLOCK_SIZE as usize];
+        let mut empty = [0u8; BLOCK_SIZE as usize];
+        empty[510] = b'D';
+        empty[511] = b'R';
         self.write_block_into(second, &empty)?;
-        self.write_fat_entry(first, 1)?;
+        self.write_fat_entry(first, second)?;
         self.write_fat_entry(second, 1)?;
         Ok(())
     }
@@ -553,13 +634,25 @@ impl Volume {
         self.adjust_free_blocks(count as i32)
     }
 
+    pub(crate) fn link_run(&mut self, start: u32, count: u32) -> Result<(), VolumeError> {
+        if count == 0 {
+            return Ok(());
+        }
+        for offset in 0..count {
+            let next = if offset + 1 == count { 1 } else { start + offset + 1 };
+            self.write_fat_entry(start + offset, next)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn allocate_contiguous(&mut self, need: u32) -> Result<u32, VolumeError> {
         let total = self.total_blocks();
-        if total < RESERVED_BLOCKS + need {
+        let origin = super::format::first_file_block(total);
+        if total < origin + need {
             return Err(VolumeError::OutOfSpace(need));
         }
         let last_start = total - need;
-        'search: for start in RESERVED_BLOCKS..=last_start {
+        'search: for start in origin..=last_start {
             let mut ok = true;
             for off in 0..need {
                 let b = start + off;
