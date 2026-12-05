@@ -1110,7 +1110,8 @@ fn test_copy_into_folder_reroots_banks_that_name_the_source_disk() {
         b"LIBRARY",
         &[keys_slot, piano, 9],
     );
-    write_thoralt_fib(&mut payload, 0x22 + 28, true, 4, b"OLDDISK", &[keys_slot, piano]);
+    // Foreign track: path is not among the files we copy, so it must stay OLDDISK.
+    write_thoralt_fib(&mut payload, 0x22 + 28, true, 4, b"OLDDISK", &[30]);
     let mut header = [0u8; BLOCK_SIZE as usize];
     header[0] = 0x0D;
     header[1] = 0x0A;
@@ -1186,7 +1187,7 @@ fn test_copy_into_folder_reroots_banks_that_name_the_source_disk() {
         Some("OUTER / KEYS / PIANO")
     );
     assert_eq!(view.tracks[1].disk_name, "OLDDISK");
-    assert_eq!(view.tracks[1].slots, vec![keys_slot, piano]);
+    assert_eq!(view.tracks[1].slots, vec![30]);
 }
 
 #[test]
@@ -1304,4 +1305,110 @@ fn test_reorder_entry_moves_a_file_and_leaves_banks_until_applied() {
     let fixed = inspect_bank_paths(&vol, DirId::ROOT, kit).unwrap();
     assert_eq!(fixed.tracks[0].slots, vec![piano_now]);
     assert_eq!(fixed.tracks[0].disk_name, "LIBRARY");
+}
+
+/// Banks often still name an old floppy (ASRBOOT) while sitting on another volume
+/// (ENSDISK). A copy with rewrite must retarget those FIBs — including Song — when
+/// the pointed-at files are part of the copy.
+#[test]
+fn test_copy_rewrites_song_fib_that_still_names_an_old_floppy_label() {
+    let td = tempfile::tempdir().unwrap();
+    let src_path = td.path().join("ensdisk.img");
+    let dst_path = td.path().join("test4.img");
+    format_asr_image(&src_path, 256 * 1024, &EnsoniqName::new("ENSDISK"), Force::NO).unwrap();
+    format_asr_image(&dst_path, 256 * 1024, &EnsoniqName::new("TEST4"), Force::NO).unwrap();
+    let tone = td.path().join("tone.efe");
+    tiny_instrument(&tone);
+
+    let mut src = Volume::open_rw(&src_path).unwrap();
+    src.set_volume_identity(0, &EnsoniqName::new("ENSDISK")).unwrap();
+    // Slot 0 ends a bank path, so real files start at 1+.
+    src.put_efe(DirId::ROOT, &EnsoniqName::new("FILL"), &tone)
+        .unwrap();
+    let inst = src
+        .put_efe(DirId::ROOT, &EnsoniqName::new("MOOG"), &tone)
+        .unwrap();
+    let mut song_header = [0u8; BLOCK_SIZE as usize];
+    song_header[0] = 0x0D;
+    song_header[1] = 0x0A;
+    song_header[0x2F] = 0x0D;
+    song_header[0x30] = 0x0A;
+    song_header[0x31] = 0x1A;
+    song_header[0x32] = FileType::Other(0x1D).as_u8();
+    song_header[0x35] = 1;
+    song_header[0x37] = 1;
+    let song_path = td.path().join("song.efe");
+    {
+        let mut f = File::create(&song_path).unwrap();
+        f.write_all(&song_header).unwrap();
+        f.write_all(&[0u8; BLOCK_SIZE as usize]).unwrap();
+    }
+    let song = src
+        .put_efe(DirId::ROOT, &EnsoniqName::new("TUT SONG"), &song_path)
+        .unwrap();
+
+    let mut payload = vec![0u8; BLOCK_SIZE as usize];
+    write_thoralt_header(&mut payload, 0x0000_C034);
+    write_thoralt_fib(&mut payload, 0x22, true, 5, b"ASRBOOT", &[inst]);
+    // Song is the 9th FIB (tracks 1–8 then song).
+    write_thoralt_fib(&mut payload, 0x22 + 8 * 28, true, 5, b"ASRBOOT", &[song]);
+    let mut header = [0u8; BLOCK_SIZE as usize];
+    header[0] = 0x0D;
+    header[1] = 0x0A;
+    header[0x2F] = 0x0D;
+    header[0x30] = 0x0A;
+    header[0x31] = 0x1A;
+    header[0x32] = FileType::Other(0x1E).as_u8();
+    header[0x35] = 1;
+    header[0x37] = 1;
+    let bank_path = td.path().join("tut.efe");
+    {
+        let mut f = File::create(&bank_path).unwrap();
+        f.write_all(&header).unwrap();
+        f.write_all(&payload).unwrap();
+    }
+    let bank = src
+        .put_efe(DirId::ROOT, &EnsoniqName::new("TUT BANK"), &bank_path)
+        .unwrap();
+
+    let mut dst = Volume::open_rw(&dst_path).unwrap();
+    dst.set_volume_identity(5, &EnsoniqName::new("TEST4")).unwrap();
+    // Keep slot 0 occupied so copied paths never land on the path terminator.
+    dst.put_efe(DirId::ROOT, &EnsoniqName::new("PAD"), &tone)
+        .unwrap();
+    copy_disk_entries(
+        &src,
+        DirId::ROOT,
+        &[inst, song, bank],
+        &mut dst,
+        DirId::ROOT,
+        &[],
+        &[],
+        ensiq_core::FolderDepth {
+            current: 0,
+            max: 11,
+        },
+        CopyOpts::default(),
+    )
+    .unwrap();
+
+    let dst_bank = dst
+        .read_dir(DirId::ROOT)
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.name.as_str() == "TUT BANK")
+        .unwrap()
+        .index;
+    let view = inspect_bank_paths(&dst, DirId::ROOT, dst_bank).unwrap();
+    assert_eq!(view.tracks[0].disk_name, "TEST4");
+    assert_eq!(view.tracks[0].device, 5);
+    assert_eq!(view.tracks[8].label, "Song");
+    assert_eq!(view.tracks[8].disk_name, "TEST4", "song FIB must leave ASRBOOT");
+    assert_eq!(view.tracks[8].device, 5);
+    assert_eq!(
+        view.tracks[8].resolved.as_deref(),
+        Some("TUT SONG"),
+        "song FIB must still resolve to the copied song"
+    );
 }

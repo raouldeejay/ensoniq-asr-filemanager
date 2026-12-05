@@ -250,10 +250,19 @@ export const api = {
       deviceId,
       label,
     }),
-  volResetBanks: (image: string, dirPath: string[], overrideLabels: boolean) =>
+  volBankLabels: (image: string, dirPath: string[]) =>
+    invoke<{ label: string; tracks: number }[]>("vol_bank_labels", { image, dirPath }),
+  volFolderPaths: (image: string) => invoke<string[][]>("vol_folder_paths", { image }),
+  volResetBanks: (
+    image: string,
+    dirPath: string[],
+    overrideLabels: boolean,
+    labelRoots: { label: string; path: string[] }[] = [],
+    remapRoot?: string[],
+  ) =>
     invoke<{ patched: number; skipped: number; folder: string; other_labels: string[] }>(
       "vol_reset_banks",
-      { image, dirPath, overrideLabels },
+      { image, dirPath, overrideLabels, labelRoots, remapRoot: remapRoot ?? null },
     ),
   capacityPreview: (sizeBytes: number) =>
     invoke<CapacityPreview>("capacity_preview", { sizeBytes }),

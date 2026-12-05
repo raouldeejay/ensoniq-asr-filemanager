@@ -7,7 +7,7 @@ use super::dir::{
 use super::file::{extract_efe as extract_efe_impl, open_dir_by_name};
 use crate::GieblerDiskStore;
 use crate::image_kind::{sniff_image, ImageKind};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub enum VolumeError {
 
 #[derive(Debug)]
 pub(crate) enum VolumeBacking {
-    Linear(File),
+    Linear(RefCell<File>),
     Giebler(RefCell<GieblerDiskStore>),
 }
 
@@ -98,6 +98,12 @@ pub struct Volume {
     byte_offset: u64,
     /// Total size in bytes (for bounds checks; not loaded as content).
     len: u64,
+    /// Next block to try when looking for a free run (0 → first data block).
+    alloc_cursor: u32,
+    /// Last FAT sector read or written through the cached helpers.
+    fat_cache: RefCell<Option<(u32, [u8; BLOCK_SIZE as usize])>>,
+    /// FAT entry reads during allocate/link (for tests and diagnostics).
+    fat_probes: Cell<u64>,
 }
 
 impl Volume {
@@ -114,12 +120,7 @@ impl Volume {
         let len = file.metadata()?.len();
         validate_device_id_file(&mut file, len)?;
 
-        Ok(Volume {
-            path: path.to_path_buf(),
-            backing: VolumeBacking::Linear(file),
-            byte_offset: 0,
-            len,
-        })
+        Ok(Self::from_linear(path.to_path_buf(), file, 0, len))
     }
 
     /// Open a **raw** Ensoniq image at `path` (no Giebler/Translator wrapper).
@@ -135,12 +136,7 @@ impl Volume {
         let len = file.metadata()?.len();
         validate_device_id(&mut file, len)?;
 
-        Ok(Volume {
-            path: path.to_path_buf(),
-            backing: VolumeBacking::Linear(file),
-            byte_offset: 0,
-            len,
-        })
+        Ok(Self::from_linear(path.to_path_buf(), file, 0, len))
     }
 
     pub(crate) fn open_at_byte_offset(path: &Path, base: u64) -> Result<Self, VolumeError> {
@@ -161,12 +157,29 @@ impl Volume {
         let logical_len = len.saturating_sub(base);
         validate_device_id_at(&mut file, len, base)?;
 
-        Ok(Volume {
-            path: path.to_path_buf(),
-            backing: VolumeBacking::Linear(file),
-            byte_offset: base,
-            len: logical_len,
-        })
+        Ok(Self::from_linear(path.to_path_buf(), file, base, logical_len))
+    }
+
+    fn from_linear(path: PathBuf, file: File, byte_offset: u64, len: u64) -> Self {
+        Volume {
+            path,
+            backing: VolumeBacking::Linear(RefCell::new(file)),
+            byte_offset,
+            len,
+            alloc_cursor: 0,
+            fat_cache: RefCell::new(None),
+            fat_probes: Cell::new(0),
+        }
+    }
+
+    /// Test/diagnostic: FAT entry probes since the last reset.
+    pub fn fat_probe_count(&self) -> u64 {
+        self.fat_probes.get()
+    }
+
+    /// Test/diagnostic: clear the FAT probe counter.
+    pub fn reset_fat_probe_count(&self) {
+        self.fat_probes.set(0);
     }
 
     pub(crate) fn open_with_backing(
@@ -176,7 +189,7 @@ impl Volume {
     ) -> Result<Self, VolumeError> {
         match &backing {
             VolumeBacking::Linear(file) => {
-                let mut probe = file.try_clone()?;
+                let mut probe = file.borrow().try_clone()?;
                 validate_device_id(&mut probe, len)?;
             }
             VolumeBacking::Giebler(store) => {
@@ -196,6 +209,9 @@ impl Volume {
             backing,
             byte_offset: 0,
             len,
+            alloc_cursor: 0,
+            fat_cache: RefCell::new(None),
+            fat_probes: Cell::new(0),
         })
     }
 
@@ -301,6 +317,16 @@ impl Volume {
 
     /// Create a subdirectory under `parent` and return its [`DirId`].
     pub fn create_dir(&mut self, parent: DirId, name: &EnsoniqName) -> Result<DirId, VolumeError> {
+        self.create_dir_at(parent, name, None)
+    }
+
+    /// Like [`Volume::create_dir`], but takes slot `preferred` when it is valid and free.
+    pub(crate) fn create_dir_at(
+        &mut self,
+        parent: DirId,
+        name: &EnsoniqName,
+        preferred: Option<u8>,
+    ) -> Result<DirId, VolumeError> {
         self.ensure_writable()?;
         let listing = self.read_dir(parent)?;
         if listing.used >= DIR_MAX_ENTRIES {
@@ -314,7 +340,7 @@ impl Volume {
         let dir_second = dir_first + 1;
         self.init_empty_dir_blocks(dir_first, dir_second, parent)?;
 
-        let slot = self.find_empty_slot(parent, parent != DirId::ROOT)?;
+        let slot = self.pick_slot(parent, preferred)?;
         let folder = super::dir::DirEntry {
             name: name.clone(),
             file_type: super::dir::FileType::Directory,
@@ -445,13 +471,19 @@ impl Volume {
         if offset.saturating_add(BLOCK_SIZE) > self.len {
             return Err(VolumeError::Truncated(block));
         }
-        match &mut self.backing {
+        match &self.backing {
             VolumeBacking::Linear(file) => {
+                let mut file = file.borrow_mut();
                 file.seek(SeekFrom::Start(self.byte_offset + offset))?;
                 file.write_all(data)?;
                 file.flush()?;
             }
             VolumeBacking::Giebler(_) => return Err(VolumeError::NotWritable),
+        }
+        if let Ok(mut cache) = self.fat_cache.try_borrow_mut() {
+            if cache.as_ref().is_some_and(|(b, _)| *b == block) {
+                *cache = None;
+            }
         }
         Ok(())
     }
@@ -463,7 +495,7 @@ impl Volume {
         }
         match &self.backing {
             VolumeBacking::Linear(file) => {
-                let mut file = file.try_clone()?;
+                let mut file = file.borrow_mut();
                 file.seek(SeekFrom::Start(self.byte_offset + offset))?;
                 file.read_exact(dest)?;
             }
@@ -512,6 +544,24 @@ impl Volume {
             VolumeBacking::Linear(_) => Ok(()),
             VolumeBacking::Giebler(_) => Err(VolumeError::NotWritable),
         }
+    }
+
+    /// `preferred` when that slot can hold an entry here and is empty, else the first empty slot.
+    /// Slot 0 of a folder is its parent link and is never offered.
+    pub(crate) fn pick_slot(&self, dir_id: DirId, preferred: Option<u8>) -> Result<u8, VolumeError> {
+        let skip_zero = dir_id != DirId::ROOT;
+        if let Some(slot) = preferred {
+            let usable = (slot as usize) < DIR_SLOT_COUNT && !(skip_zero && slot == 0);
+            if usable {
+                match self.dir_entry_at(dir_id, slot) {
+                    Err(VolumeError::EmptySlot(_)) => return Ok(slot),
+                    Ok(entry) if entry.file_type == super::dir::FileType::Empty => return Ok(slot),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.find_empty_slot(dir_id, skip_zero)
     }
 
     pub(crate) fn find_empty_slot(&self, dir_id: DirId, skip_slot_zero: bool) -> Result<u8, VolumeError> {
@@ -603,7 +653,32 @@ impl Volume {
     }
 
     fn read_fat_entry(&self, block: u32) -> Result<u32, VolumeError> {
-        super::file::read_fat_entry(self, block)
+        use super::file::{FAT_ENTRIES_PER_BLOCK, FAT_START_BLOCK};
+        self.fat_probes.set(self.fat_probes.get().saturating_add(1));
+        let fat_sector = FAT_START_BLOCK + (block / FAT_ENTRIES_PER_BLOCK) as u64;
+        let entry_index = block % FAT_ENTRIES_PER_BLOCK;
+        let offset = fat_sector * BLOCK_SIZE + (entry_index as u64) * 3;
+        if offset + 3 > self.len {
+            return Err(VolumeError::Truncated(block));
+        }
+        let block_index = (offset / BLOCK_SIZE) as u32;
+        let in_block = (offset % BLOCK_SIZE) as usize;
+        let hit = self
+            .fat_cache
+            .borrow()
+            .as_ref()
+            .filter(|(b, _)| *b == block_index)
+            .map(|(_, bytes)| *bytes);
+        let block_buf = if let Some(bytes) = hit {
+            bytes
+        } else {
+            let mut block_buf = [0u8; BLOCK_SIZE as usize];
+            self.read_block_into(block_index, &mut block_buf)?;
+            *self.fat_cache.borrow_mut() = Some((block_index, block_buf));
+            block_buf
+        };
+        let raw = &block_buf[in_block..in_block + 3];
+        Ok(((raw[0] as u32) << 16) | ((raw[1] as u32) << 8) | (raw[2] as u32))
     }
 
     pub(crate) fn write_fat_entry(&mut self, block: u32, value: u32) -> Result<(), VolumeError> {
@@ -617,11 +692,23 @@ impl Volume {
         let block_index = (offset / BLOCK_SIZE) as u32;
         let in_block = (offset % BLOCK_SIZE) as usize;
         let mut block_buf = [0u8; BLOCK_SIZE as usize];
-        self.read_block_into(block_index, &mut block_buf)?;
+        let hit = self
+            .fat_cache
+            .borrow()
+            .as_ref()
+            .filter(|(b, _)| *b == block_index)
+            .map(|(_, bytes)| *bytes);
+        if let Some(bytes) = hit {
+            block_buf = bytes;
+        } else {
+            self.read_block_into(block_index, &mut block_buf)?;
+        }
         block_buf[in_block] = ((value >> 16) & 0xFF) as u8;
         block_buf[in_block + 1] = ((value >> 8) & 0xFF) as u8;
         block_buf[in_block + 2] = (value & 0xFF) as u8;
-        self.write_block_into(block_index, &block_buf)
+        self.write_block_into(block_index, &block_buf)?;
+        *self.fat_cache.borrow_mut() = Some((block_index, block_buf));
+        Ok(())
     }
 
     pub(crate) fn free_block_run(&mut self, start: u32, count: u32) -> Result<(), VolumeError> {
@@ -630,6 +717,10 @@ impl Volume {
         }
         for offset in 0..count {
             self.write_fat_entry(start + offset, 0)?;
+        }
+        let origin = super::format::first_file_block(self.total_blocks());
+        if start < self.alloc_cursor {
+            self.alloc_cursor = start.max(origin);
         }
         self.adjust_free_blocks(count as i32)
     }
@@ -652,27 +743,55 @@ impl Volume {
             return Err(VolumeError::OutOfSpace(need));
         }
         let last_start = total - need;
-        'search: for start in origin..=last_start {
+        let mut cursor = self.alloc_cursor;
+        if cursor < origin || cursor > last_start {
+            cursor = origin;
+        }
+
+        if let Some(start) = self.find_free_run(cursor, last_start, need, total)? {
+            self.alloc_cursor = start.saturating_add(need).min(total);
+            self.adjust_free_blocks(-(need as i32))?;
+            return Ok(start);
+        }
+        if cursor > origin {
+            if let Some(start) = self.find_free_run(origin, cursor - 1, need, total)? {
+                self.alloc_cursor = start.saturating_add(need).min(total);
+                self.adjust_free_blocks(-(need as i32))?;
+                return Ok(start);
+            }
+        }
+        Err(VolumeError::OutOfSpace(need))
+    }
+
+    fn find_free_run(
+        &self,
+        from: u32,
+        last_start: u32,
+        need: u32,
+        total: u32,
+    ) -> Result<Option<u32>, VolumeError> {
+        let mut start = from;
+        while start <= last_start {
             let mut ok = true;
+            let mut skip_to = start + 1;
             for off in 0..need {
                 let b = start + off;
                 if b >= total {
-                    ok = false;
-                    break;
+                    return Ok(None);
                 }
                 let fat = self.read_fat_entry(b)?;
                 if fat != 0 {
                     ok = false;
+                    skip_to = b + 1;
                     break;
                 }
             }
-            if !ok {
-                continue 'search;
+            if ok {
+                return Ok(Some(start));
             }
-            self.adjust_free_blocks(-(need as i32))?;
-            return Ok(start);
+            start = skip_to;
         }
-        Err(VolumeError::OutOfSpace(need))
+        Ok(None)
     }
 
     fn adjust_free_blocks(&mut self, delta: i32) -> Result<(), VolumeError> {

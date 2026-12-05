@@ -1,7 +1,7 @@
 //! Catalog names, recursive copy, host import, and directory sort.
 
 use super::bank_path::rewrite_bank_slot_paths;
-use super::copy::{copy_entry, CopyError, CopyOpts};
+use super::copy::{CopyError, CopyOpts};
 use crate::{
     DirEntry, DirId, EnsoniqName, FileType, Volume, VolumeError, DIR_ENTRY_LEN, DIR_MAX_ENTRIES,
     ROOT_PRESENTATION_SLOT,
@@ -63,7 +63,9 @@ fn fit_name(raw: &str) -> String {
         }
         if ch.is_ascii_alphabetic() {
             out.push(ch.to_ascii_uppercase());
-        } else if ch.is_ascii_digit() || ch == ' ' || ch == '-' || ch == '_' {
+        } else if ch.is_ascii_digit() || ch == ' ' || ch == '-' || ch == '_' || ch == '*' || ch == '+'
+        {
+            // `*` / `+` appear in factory catalog names (e.g. MOVE ME*8MB, STBS+HITS).
             out.push(ch);
         }
     }
@@ -273,8 +275,11 @@ pub fn copy_disk_entries(
         replacements: Vec::new(),
         banks: Vec::new(),
     };
+    let mut chosen = Vec::new();
     for index in indexes {
-        let entry = ctx.src.entry_at(src_dir, *index)?;
+        chosen.push(ctx.src.entry_at(src_dir, *index)?);
+    }
+    for entry in slot_keeping_first(chosen, dst_dir) {
         copy_disk_entry(
             &mut ctx,
             src_dir,
@@ -339,7 +344,9 @@ fn copy_disk_entry(
             });
             return Ok(());
         };
-        let child = ctx.dst.create_dir(dst_dir, &EnsoniqName::new(&name))?;
+        let child = ctx
+            .dst
+            .create_dir_at(dst_dir, &EnsoniqName::new(&name), Some(entry.index))?;
         let slot = ctx
             .dst
             .read_dir(dst_dir)?
@@ -356,16 +363,31 @@ fn copy_disk_entry(
         ctx.report.copied += 1;
         let src_child = DirId(entry.first_block);
         let kids = ctx.src.read_dir(src_child)?;
-        for kid in kids.entries {
-            if kid.file_type == FileType::ParentLink {
-                continue;
-            }
+        let kids: Vec<DirEntry> = kids
+            .entries
+            .into_iter()
+            .filter(|kid| kid.file_type != FileType::ParentLink)
+            .collect();
+        for kid in slot_keeping_first(kids, child) {
             copy_disk_entry(ctx, src_child, &kid, child, &src_path, &dst_path, folder_depth + 1)?;
         }
         return Ok(());
     }
 
     if matches!(entry.file_type, FileType::Empty | FileType::ParentLink) {
+        return Ok(());
+    }
+    // The OS sits in slot 0 of a disk's root. A folder's slot 0 is its parent link, and
+    // the ASR only boots an OS from a root, so it stays behind when a disk goes into a folder.
+    if src_dir == DirId::ROOT
+        && entry.index == 0
+        && entry.file_type.is_operating_system()
+        && dst_dir != DirId::ROOT
+    {
+        ctx.report.notes.push(TransferNote {
+            path: entry.name.as_str().to_string(),
+            reason: "operating system: it stays on the root of a disk, not in a folder".into(),
+        });
         return Ok(());
     }
     let listing = ctx.dst.read_dir(dst_dir)?;
@@ -384,7 +406,7 @@ fn copy_disk_entry(
         });
         return Ok(());
     };
-    let slot = copy_entry(
+    let slot = super::copy::copy_entry_at(
         ctx.src,
         src_dir,
         entry.index,
@@ -392,6 +414,7 @@ fn copy_disk_entry(
         dst_dir,
         &EnsoniqName::new(&name),
         ctx.opts.clone(),
+        Some(entry.index),
     )?;
     let mut src_path = src_chain.to_vec();
     src_path.push(entry.index);
@@ -403,6 +426,13 @@ fn copy_disk_entry(
     }
     ctx.report.copied += 1;
     Ok(())
+}
+
+/// Entries that can keep their slot in `dst_dir` go first, in slot order, so one that cannot
+/// (slot 0 of a folder is its parent link) never takes a slot another entry wants.
+fn slot_keeping_first(mut entries: Vec<DirEntry>, dst_dir: DirId) -> Vec<DirEntry> {
+    entries.sort_by_key(|e| (dst_dir != DirId::ROOT && e.index == 0, e.index));
+    entries
 }
 
 /// Move entries into `dst`. A folder's parent link is updated. Banks that pointed at a

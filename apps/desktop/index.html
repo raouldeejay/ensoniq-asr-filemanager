@@ -24,7 +24,6 @@
             <button type="button" class="pending-mark" id="pending-left" hidden>Banks are behind the file order</button>
           </div>
           <div class="breadcrumbs" aria-label="Directory trail"></div>
-          <div class="command-bar" id="commands-left"></div>
           <div class="pane-path" hidden></div>
           <div class="listing">
             <table>
@@ -41,6 +40,7 @@
             </table>
             <div class="empty-state" hidden></div>
           </div>
+          <div class="command-bar" id="commands-left"></div>
         </section>
 
         <section class="pane" id="pane-right">
@@ -50,7 +50,6 @@
             <button type="button" class="pending-mark" id="pending-right" hidden>Banks are behind the file order</button>
           </div>
           <div class="breadcrumbs" aria-label="Directory trail"></div>
-          <div class="command-bar" id="commands-right"></div>
           <div class="pane-path" hidden></div>
           <div class="listing">
             <table>
@@ -67,6 +66,7 @@
             </table>
             <div class="empty-state" hidden></div>
           </div>
+          <div class="command-bar" id="commands-right"></div>
         </section>
       </div>
       <aside id="bank-map" class="bank-map" hidden></aside>
@@ -85,6 +85,9 @@
     </dialog>
 
     <div id="menu" class="menu" hidden role="menu"></div>
-    <div id="status-bar" role="status"></div>
+    <div id="status-bar">
+      <p id="status-text" role="status"></p>
+      <button type="button" id="about-btn">About</button>
+    </div>
   </body>
 </html>

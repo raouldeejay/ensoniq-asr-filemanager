@@ -1,3 +1,5 @@
+import { defaultRemapRootIndex, guessRootFolder, remapRootChoices } from "./labelRoot";
+import { volumeTrail } from "./navigation";
 import {
   api,
   pickFile,
@@ -36,6 +38,7 @@ type PaneState = {
   selectedIndexes: number[];
   hostRoot: string | null;
   hostPath: string | null;
+  hostReturn: { root: string; path: string } | null;
   hostEntries: HostRow[] | null;
   selectedPaths: string[];
   writePolicy: string | null;
@@ -60,6 +63,7 @@ function emptyPane(label: string): PaneState {
     selectedIndexes: [],
     hostRoot: null,
     hostPath: null,
+    hostReturn: null,
     hostEntries: null,
     selectedPaths: [],
     writePolicy: null,
@@ -84,8 +88,62 @@ function el<T extends HTMLElement>(sel: string): T {
 
 function setStatus(msg: string, isError = false) {
   const bar = el<HTMLElement>("#status-bar");
-  bar.textContent = msg;
+  el("#status-text").textContent = msg;
   bar.classList.toggle("error", isError);
+  bar.classList.remove("busy");
+}
+
+function setBusy(msg: string) {
+  document.body.classList.add("busy");
+  const bar = el<HTMLElement>("#status-bar");
+  el("#status-text").textContent = msg;
+  bar.classList.remove("error");
+  bar.classList.add("busy");
+}
+
+function clearBusy() {
+  document.body.classList.remove("busy");
+  el<HTMLElement>("#status-bar").classList.remove("busy");
+}
+
+function showAbout() {
+  const dialog = el<HTMLDialogElement>("#sheet");
+  el("#sheet-title").textContent = "About Ensoniq File Manager";
+  const box = el("#sheet-fields");
+  box.innerHTML = "";
+  const body = document.createElement("div");
+  body.className = "about-body";
+  body.innerHTML = `
+    <p>Ensoniq File Manager manages ZuluSCSI cards and Ensoniq ASR disk images. It is original software, licensed under MIT or Apache-2.0.</p>
+    <p>Thanks to the people who documented and explored these formats over the years — among them Thoralt Franz, Gary Giebler, Steve Quartly, Terje Finstad, Juha Forsten, and others in the Ensoniq community — and to the makers of tools such as EnsoniqFS, EpsLin, and Translator that helped keep the instruments usable.</p>
+    <p>Ensoniq, ASR, and related names are trademarks of their owners.</p>
+    <p>The core browser and copy tools stay open. Later paid options may include a bank editor or WAV extraction; binary builds may invite donations without locking the source tree.</p>
+  `;
+  box.appendChild(body);
+  el("#sheet-hint").textContent = "";
+  const ok = el<HTMLButtonElement>("#sheet-ok");
+  const cancel = el<HTMLButtonElement>("#sheet-cancel");
+  ok.hidden = true;
+  cancel.textContent = "Close";
+  const form = el<HTMLFormElement>("#sheet-form");
+  const restore = () => {
+    ok.hidden = false;
+    cancel.textContent = "Cancel";
+    cancel.onclick = null;
+  };
+  const onClose = () => {
+    dialog.removeEventListener("close", onClose);
+    form.removeEventListener("submit", onSubmit);
+    restore();
+  };
+  const onSubmit = (ev: Event) => {
+    ev.preventDefault();
+    dialog.close();
+  };
+  form.addEventListener("submit", onSubmit);
+  dialog.addEventListener("close", onClose);
+  cancel.onclick = () => dialog.close();
+  dialog.showModal();
 }
 
 async function refreshPane(pane: PaneId) {
@@ -184,7 +242,15 @@ function renderDiskHead(pane: PaneId) {
 function renderCommands(pane: PaneId) {
   const bar = el<HTMLElement>(`#commands-${pane}`);
   bar.innerHTML = "";
-  for (const command of commandsFor(pane)) {
+  const commands = commandsFor(pane);
+  if (commands.length === 0) {
+    const hint = document.createElement("span");
+    hint.className = "command-hint";
+    hint.textContent = "Select a file";
+    bar.appendChild(hint);
+    return;
+  }
+  for (const command of commands) {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = command.label;
@@ -218,7 +284,12 @@ function commandsFor(pane: PaneId): { label: string; run: () => void }[] {
 function renderPane(pane: PaneId) {
   const p = state[pane];
   const root = el<HTMLElement>(`#pane-${pane}`);
+  const listing = root.querySelector<HTMLElement>(".listing")!;
+  const scrollTop = listing.scrollTop;
   const tbody = root.querySelector("tbody")!;
+  const restoreScroll = () => {
+    listing.scrollTop = scrollTop;
+  };
   renderDiskHead(pane);
   const switchBtn = el<HTMLButtonElement>(`#show-${pane}`);
   if (p.facts) switchBtn.textContent = p.facts.label;
@@ -262,15 +333,21 @@ function renderPane(pane: PaneId) {
           return;
         }
         if (entry.file_type === "image") {
-          await openPathOnPane(pane, entry.path);
+          const from =
+            p.hostRoot && p.hostPath ? { root: p.hostRoot, path: p.hostPath } : null;
+          await openPathOnPane(pane, entry.path, from);
         }
       });
       tbody.appendChild(tr);
     });
     renderHostCrumbs(pane);
+    restoreScroll();
     return;
   }
-  if (!p.listing) return;
+  if (!p.listing) {
+    restoreScroll();
+    return;
+  }
 
   for (const entry of p.listing.entries) {
     const tr = document.createElement("tr");
@@ -338,26 +415,26 @@ function renderPane(pane: PaneId) {
     tbody.appendChild(tr);
   }
 
+  const folderLabel = p.hostReturn
+    ? p.hostReturn.path.split("/").filter(Boolean).pop() || "Folder"
+    : null;
   const crumbs = root.querySelector(".breadcrumbs")!;
   crumbs.innerHTML = "";
-  const rootCrumb = document.createElement("button");
-  rootCrumb.type = "button";
-  rootCrumb.textContent = "ROOT";
-  rootCrumb.addEventListener("click", async () => {
-    p.dirPath = [];
-    await refreshPane(pane);
-  });
-  crumbs.appendChild(rootCrumb);
-  p.dirPath.forEach((seg, i) => {
+  for (const crumb of volumeTrail(folderLabel, p.dirPath)) {
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = seg;
+    b.textContent = crumb.target === "folder" ? `← ${crumb.label}` : crumb.label;
     b.addEventListener("click", async () => {
-      p.dirPath = p.dirPath.slice(0, i + 1);
+      if (crumb.target === "folder") {
+        await returnToFolder(pane);
+        return;
+      }
+      p.dirPath = crumb.target === "root" ? [] : p.dirPath.slice(0, crumb.target);
       await refreshPane(pane);
     });
     crumbs.appendChild(b);
-  });
+  }
+  restoreScroll();
 }
 
 function selectDisk(pane: PaneId, index: number, ev: MouseEvent) {
@@ -458,7 +535,11 @@ async function openImageOnPane(pane: PaneId) {
   await openPathOnPane(pane, path);
 }
 
-async function openPathOnPane(pane: PaneId, path: string) {
+async function openPathOnPane(
+  pane: PaneId,
+  path: string,
+  fromHost: { root: string; path: string } | null = null,
+) {
   await leaveDisk(pane);
   try {
     const summary = await api.openSource(path);
@@ -470,6 +551,7 @@ async function openPathOnPane(pane: PaneId, path: string) {
     p.hostPath = null;
     p.hostRoot = null;
     p.hostEntries = null;
+    p.hostReturn = fromHost;
     p.dirPath = [];
     p.selectedIndex = null;
     p.selectedIndexes = [];
@@ -481,6 +563,7 @@ async function openPathOnPane(pane: PaneId, path: string) {
       p.imagePath = path;
       p.writePolicy = pane === "left" ? "read_only_source" : summary.write_policy;
     } else {
+      if (fromHost) await returnToFolder(pane);
       setStatus(`${summary.kind} opened read-only at ${path}; pick a .img to list/copy.`, true);
       return;
     }
@@ -489,8 +572,39 @@ async function openPathOnPane(pane: PaneId, path: string) {
     setStatus(`Opened on ${pane}: ${p.sourcePath ?? p.imagePath}${mode}`);
     if (p.imagePath) await offerLayoutRepair(pane, p.imagePath);
   } catch (e) {
+    if (fromHost) {
+      const p = state[pane];
+      p.hostReturn = fromHost;
+      await returnToFolder(pane);
+    }
     setStatus(String(e), true);
   }
+}
+
+async function returnToFolder(pane: PaneId) {
+  const back = state[pane].hostReturn;
+  if (!back) return;
+  await leaveDisk(pane);
+  const p = state[pane];
+  p.imagePath = null;
+  p.sourcePath = null;
+  p.cardDir = null;
+  p.scsiId = null;
+  p.zuluImages = [];
+  p.writePolicy = null;
+  p.facts = null;
+  p.listing = null;
+  p.bootMeta = null;
+  p.dirPath = [];
+  p.selectedIndex = null;
+  p.selectedIndexes = [];
+  p.selectedPaths = [];
+  p.hostEntries = null;
+  p.hostReturn = null;
+  p.hostRoot = back.root;
+  p.hostPath = back.path;
+  await refreshPane(pane);
+  setStatus(`Back in ${back.path}`);
 }
 
 async function openZuluCard(pane: PaneId) {
@@ -509,6 +623,7 @@ async function loadZuluCard(pane: PaneId, cardDir: string) {
   p.cardDir = cardDir;
   p.hostPath = null;
   p.hostRoot = null;
+  p.hostReturn = null;
   p.hostEntries = null;
   p.selectedPaths = [];
   p.zuluImages = images.map((img) => ({
@@ -550,6 +665,7 @@ async function openFolderOnPane(pane: PaneId) {
   const p = state[pane];
   p.hostRoot = path;
   p.hostPath = path;
+  p.hostReturn = null;
   p.imagePath = null;
   p.cardDir = null;
   p.zuluImages = [];
@@ -586,6 +702,74 @@ function folderName(_pane: PaneId): string {
   return "";
 }
 
+type RemapSetup = {
+  remapRoot: string[];
+  labelRoots: { label: string; path: string[] }[];
+};
+
+/**
+ * Pick the folder bank paths are relative to (may be above the folder we scan), then for
+ * each foreign disk label pick the folder that stands in for that disk — or leave it alone.
+ * Returns null when the user cancels.
+ */
+async function chooseRemapSetup(
+  image: string,
+  dirPath: string[],
+): Promise<RemapSetup | null> {
+  const folders = await api.volFolderPaths(image);
+  const choices = remapRootChoices(dirPath, folders);
+  const remapOptions = choices.map((choice, index) => ({
+    value: String(index),
+    label: choice.label,
+  }));
+  const labels = await api.volBankLabels(image, dirPath);
+  const labelOptions = [
+    { value: "", label: "Leave these banks as they are" },
+    ...choices.map((choice, index) => ({ value: String(index), label: choice.label })),
+  ];
+  const fields = [
+    {
+      name: "remap_root",
+      label:
+        "Paths are relative to this folder. Use This disk (root) when banks already path from the volume root, or a parent when they still name a higher folder.",
+      value: String(defaultRemapRootIndex(dirPath, choices)),
+      options: remapOptions,
+    },
+    ...labels.map((entry) => {
+      const folderChoices = choices.filter((c) => c.path.length > 0);
+      const guess = guessRootFolder(
+        entry.label,
+        folderChoices.map((c) => c.path),
+      );
+      const guessed = guess >= 0 ? folderChoices[guess] : null;
+      const guessChoice =
+        guessed == null
+          ? 0 // This disk (root) — mislabelled banks usually still resolve from the volume root
+          : choices.findIndex(
+              (c) =>
+                c.path.length === guessed.path.length &&
+                c.path.every((part, i) => part === guessed.path[i]),
+            );
+      return {
+        name: entry.label,
+        label: `${entry.label}: ${entry.tracks} track${entry.tracks === 1 ? "" : "s"} name another disk. Map that label onto:`,
+        value: String(guessChoice >= 0 ? guessChoice : 0),
+        options: labelOptions,
+      };
+    }),
+  ];
+  const answer = await askSheet("Remap bank paths", fields, "Reset banks");
+  if (!answer) return null;
+  const remapRoot = choices[Number(answer.remap_root)]?.path ?? dirPath;
+  const labelRoots = labels
+    .filter((entry) => answer[entry.label] !== "")
+    .map((entry) => ({
+      label: entry.label,
+      path: choices[Number(answer[entry.label])]?.path ?? [],
+    }));
+  return { remapRoot, labelRoots };
+}
+
 async function resetBanks(pane: PaneId) {
   if (!requireWritableDisk(pane)) return;
   const p = state[pane];
@@ -595,7 +779,15 @@ async function resetBanks(pane: PaneId) {
   const dirPath =
     selectedDirs.length === 1 ? [...p.dirPath, selectedDirs[0].name] : p.dirPath;
   try {
-    const report = await api.volResetBanks(p.imagePath!, dirPath, false);
+    const setup = await chooseRemapSetup(p.imagePath!, dirPath);
+    if (setup === null) return;
+    const report = await api.volResetBanks(
+      p.imagePath!,
+      dirPath,
+      false,
+      setup.labelRoots,
+      setup.remapRoot,
+    );
     if (report.other_labels.length > 0) {
       const names = report.other_labels.join(", ");
       const ok = window.confirm(
@@ -614,7 +806,13 @@ async function resetBanks(pane: PaneId) {
     }
     const done =
       report.other_labels.length > 0
-        ? await api.volResetBanks(p.imagePath!, dirPath, true)
+        ? await api.volResetBanks(
+            p.imagePath!,
+            dirPath,
+            true,
+            setup.labelRoots,
+            setup.remapRoot,
+          )
         : report;
     const skipped =
       done.skipped === 0 ? "" : ` Left ${done.skipped} that do not point at a file here.`;
@@ -830,7 +1028,10 @@ async function copySelection(from: PaneId, move = false) {
         setStatus("Select one or more files or folders.", true);
         return;
       }
+      const n = src.selectedPaths.length;
+      setBusy(`Copying ${n} item${n === 1 ? "" : "s"} onto the destination…`);
       const row = await api.volImport(dst.imagePath, dst.dirPath, src.selectedPaths, dst.dirPath.length);
+      clearBusy();
       setStatus(describeTransfer(row));
       await refreshPane(destId);
       return;
@@ -843,6 +1044,9 @@ async function copySelection(from: PaneId, move = false) {
       setStatus("Hold Option and drop on a folder to move files inside this disk.", true);
       return;
     }
+    const n = src.selectedIndexes.length;
+    const verb = move ? "Moving" : "Copying";
+    setBusy(`${verb} ${n} item${n === 1 ? "" : "s"} — the window stays usable while this runs…`);
     const row = await api.volCopyMany({
       src: src.imagePath,
       dst: dst.imagePath,
@@ -853,10 +1057,12 @@ async function copySelection(from: PaneId, move = false) {
       rewriteBanks: true,
     });
     if (move && from !== "left") await api.volRemove(src.imagePath, src.dirPath, src.selectedIndexes);
+    clearBusy();
     setStatus(`${describeTransfer(row)} Banks that named the source disk now use this disk and the new slots.`);
     await refreshPane(destId);
     if (move && from !== "left") await refreshPane(from);
   } catch (e) {
+    clearBusy();
     setStatus(String(e), true);
   }
 }
@@ -1018,7 +1224,14 @@ async function createZuluCard(pane: PaneId) {
   }
 }
 
-type SheetField = { name: string; label: string; value?: string; type?: string };
+type SheetField = {
+  name: string;
+  label: string;
+  value?: string;
+  type?: string;
+  /** Renders a drop-down instead of a text box. */
+  options?: { value: string; label: string }[];
+};
 
 function extentNote(contiguous: boolean): string {
   return contiguous
@@ -1085,15 +1298,30 @@ function askSheet(
   for (const field of fields) {
     const label = document.createElement("label");
     label.textContent = field.label;
-    const input = document.createElement("input");
-    input.name = field.name;
-    input.type = field.type ?? "text";
-    input.value = field.value ?? "";
-    label.appendChild(input);
+    if (field.options) {
+      const select = document.createElement("select");
+      select.name = field.name;
+      for (const option of field.options) {
+        const node = document.createElement("option");
+        node.value = option.value;
+        node.textContent = option.label;
+        select.appendChild(node);
+      }
+      select.value = field.value ?? field.options[0]?.value ?? "";
+      label.appendChild(select);
+    } else {
+      const input = document.createElement("input");
+      input.name = field.name;
+      input.type = field.type ?? "text";
+      input.value = field.value ?? "";
+      label.appendChild(input);
+    }
     box.appendChild(label);
   }
   el("#sheet-hint").textContent = "";
-  el("#sheet-ok").textContent = ok;
+  const okBtn = el<HTMLButtonElement>("#sheet-ok");
+  okBtn.hidden = false;
+  okBtn.textContent = ok;
   el("#sheet-cancel").textContent = cancel;
   return new Promise((resolve) => {
     const form = el<HTMLFormElement>("#sheet-form");
@@ -1366,6 +1594,7 @@ function wirePane(pane: PaneId) {
 window.addEventListener("DOMContentLoaded", () => {
   wirePane("left");
   wirePane("right");
+  el("#about-btn").addEventListener("click", () => showAbout());
   el("#show-left").addEventListener("click", () => {
     document.body.classList.remove("show-right");
     el("#show-left").setAttribute("aria-selected", "true");

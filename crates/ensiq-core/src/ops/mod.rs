@@ -1,5 +1,6 @@
 //! Cross-volume operations (copy, bank path rewrite).
 
+mod bank_effect;
 mod bank_path;
 mod copy;
 mod directory;
@@ -8,9 +9,16 @@ mod os_root;
 mod transfer;
 mod zulu_create;
 
+pub use bank_effect::{
+    bank_effect_name, clear_effect_flags_in_folder, clear_track_effect_flags, embed_effect_into_bank,
+    embed_effects_in_folder, match_demo_effect_name, zero_effect_pad_in_folder,
+    zero_nonconformant_effect_pad,
+    BankEffectError, BankEffectReport, BANK_EFFECT_OFF,
+};
 pub use bank_path::{
     build_cross_volume_path_remap, inspect_bank_paths, remap_bank_paths, reset_banks_in_folder,
     retarget_bank_labels, retarget_banks_from_label, retarget_banks_under, BankResetReport,
+    reset_banks_with_roots, unmatched_bank_labels, BankLabelUse,
     BankInspection, BankPathError,
     BankTrack, PathRemap, RemapReport, BANK_PATH_RECORD_LEN, BANK_PATH_RECORD_MAGIC,
     BANK_PATH_TABLE_OFF, BANK_PATH_TABLE_STRIDE,

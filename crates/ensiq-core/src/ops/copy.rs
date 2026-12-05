@@ -36,6 +36,20 @@ pub fn copy_entry(
     dst_name: &EnsoniqName,
     opts: CopyOpts,
 ) -> Result<u8, CopyError> {
+    copy_entry_at(src, src_dir, src_index, dst, dst_dir, dst_name, opts, None)
+}
+
+/// Like [`copy_entry`], but takes slot `preferred` in `dst_dir` when it is valid and free.
+pub(crate) fn copy_entry_at(
+    src: &Volume,
+    src_dir: DirId,
+    src_index: u8,
+    dst: &mut Volume,
+    dst_dir: DirId,
+    dst_name: &EnsoniqName,
+    opts: CopyOpts,
+    preferred: Option<u8>,
+) -> Result<u8, CopyError> {
     if opts.rewrite_banks && opts.path_remap.is_none() {
         return Err(CopyError::PathRemapRequired);
     }
@@ -62,7 +76,7 @@ pub fn copy_entry(
     let payload_blocks = entry.size_blocks;
     dst.ensure_writable()?;
     let first = dst.allocate_contiguous(payload_blocks)?;
-    let result = write_copy(src, &entry, dst, dst_dir, dst_name, &opts, first);
+    let result = write_copy(src, &entry, dst, dst_dir, dst_name, &opts, first, preferred);
     if result.is_err() {
         // Give the reserved blocks back; nothing points at them.
         let _ = dst.free_block_run(first, payload_blocks);
@@ -78,6 +92,7 @@ fn write_copy(
     dst_name: &EnsoniqName,
     opts: &CopyOpts,
     first: u32,
+    preferred: Option<u8>,
 ) -> Result<u8, CopyError> {
     let payload_blocks = entry.size_blocks;
     dst.ensure_run_writable(first, payload_blocks)?;
@@ -91,7 +106,7 @@ fn write_copy(
             break;
         }
         src.read_block_into(entry.first_block + i, &mut block_buf)?;
-        if opts.rewrite_banks && entry.file_type == FileType::Bank {
+        if opts.rewrite_banks && super::bank_path::is_bank_file(entry.file_type) {
             if let Some(map) = &opts.path_remap {
                 remap_bank_paths(&mut block_buf, map)?;
             }
@@ -129,7 +144,7 @@ fn write_copy(
     };
 
     dst.link_run(first, blocks_written)?;
-    let slot = dst.find_empty_slot(dst_dir, dst_dir != DirId::ROOT)?;
+    let slot = dst.pick_slot(dst_dir, preferred)?;
     copied.index = slot;
     dst.write_dir_entry(dst_dir, slot, &copied)?;
 

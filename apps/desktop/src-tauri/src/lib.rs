@@ -34,6 +34,8 @@ pub fn run() {
             commands::vol_identity,
             commands::vol_set_identity,
             commands::vol_reset_banks,
+            commands::vol_bank_labels,
+            commands::vol_folder_paths,
             commands::vol_repair_directory,
             commands::vol_layout_health,
             commands::vol_repair_layout,

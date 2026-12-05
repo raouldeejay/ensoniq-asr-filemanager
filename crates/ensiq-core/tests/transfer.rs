@@ -52,6 +52,12 @@ fn test_catalog_name_falls_back_to_filename_stem() {
 }
 
 #[test]
+fn test_catalog_name_keeps_star_and_plus_from_factory_names() {
+    assert_eq!(catalog_name(&[], "MOVE ME*8MB.efe"), "MOVE ME*8MB");
+    assert_eq!(catalog_name(&[], "STBS+HITS 1-.efe"), "STBS+HITS 1-");
+}
+
+#[test]
 fn test_unique_catalog_name_adds_suffix_inside_12_chars() {
     let mut taken = HashSet::new();
     let first = unique_catalog_name(&mut taken, "PIANO").unwrap();

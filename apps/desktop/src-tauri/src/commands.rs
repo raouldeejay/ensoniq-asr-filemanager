@@ -5,7 +5,7 @@ use ensiq_core::{
     export_zulu_card, format_asr_image, import_host_path, inspect_bank_paths, install_os_on_root,
     apply_slot_replacements, move_disk_entries,     place_asr_image_on_card, place_root_slot5, repair_directory,
     inspect_layout, repair_layout,
-    remove_disk_entries, reorder_entry, reset_banks_in_folder, retarget_bank_labels,
+    remove_disk_entries, reorder_entry, reset_banks_with_roots, unmatched_bank_labels, retarget_bank_labels,
     retarget_banks_from_label, audit_zulu_images,
     sort_directory_by_name,
     open_ensoniq_source, Advisory, CapacityClass, CopyOpts, DirEntry, DirId, EnsoniqName, FileType,
@@ -298,7 +298,35 @@ pub struct CpRow {
 }
 
 #[tauri::command]
-pub fn vol_cp(
+pub async fn vol_cp(
+    src: String,
+    dst: String,
+    src_index: u8,
+    src_dir: Option<String>,
+    dst_dir: Option<String>,
+    src_dir_path: Option<Vec<String>>,
+    dst_dir_path: Option<Vec<String>>,
+    name: String,
+    rewrite_banks: bool,
+) -> Result<CpRow, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vol_cp_blocking(
+            src,
+            dst,
+            src_index,
+            src_dir,
+            dst_dir,
+            src_dir_path,
+            dst_dir_path,
+            name,
+            rewrite_banks,
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn vol_cp_blocking(
     src: String,
     dst: String,
     src_index: u8,
@@ -774,7 +802,20 @@ fn transfer_row(report: ensiq_core::TransferReport) -> TransferRow {
 }
 
 #[tauri::command]
-pub fn vol_import(
+pub async fn vol_import(
+    volume: String,
+    dir_path: Vec<String>,
+    sources: Vec<String>,
+    folder_depth: u8,
+) -> Result<TransferRow, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vol_import_blocking(volume, dir_path, sources, folder_depth)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn vol_import_blocking(
     volume: String,
     dir_path: Vec<String>,
     sources: Vec<String>,
@@ -804,7 +845,31 @@ pub fn vol_import(
 }
 
 #[tauri::command]
-pub fn vol_copy_many(
+pub async fn vol_copy_many(
+    src: String,
+    dst: String,
+    indexes: Vec<u8>,
+    src_dir_path: Vec<String>,
+    dst_dir_path: Vec<String>,
+    folder_depth: u8,
+    rewrite_banks: bool,
+) -> Result<TransferRow, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vol_copy_many_blocking(
+            src,
+            dst,
+            indexes,
+            src_dir_path,
+            dst_dir_path,
+            folder_depth,
+            rewrite_banks,
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn vol_copy_many_blocking(
     src: String,
     dst: String,
     indexes: Vec<u8>,
@@ -1159,16 +1224,82 @@ pub struct BankResetRow {
     pub other_labels: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub struct BankLabelRow {
+    pub label: String,
+    pub tracks: usize,
+}
+
+/// Disk labels that banks under `dir_path` name and that are not this disk's.
+#[tauri::command]
+pub fn vol_bank_labels(image: String, dir_path: Vec<String>) -> Result<Vec<BankLabelRow>, String> {
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let (dir, _) = resolve_chain(&vol, &dir_path)?;
+    let labels = unmatched_bank_labels(&vol, dir).map_err(|e| e.to_string())?;
+    Ok(labels
+        .into_iter()
+        .map(|l| BankLabelRow {
+            label: l.label,
+            tracks: l.tracks,
+        })
+        .collect())
+}
+
+/// Every folder on the disk, as name paths from the root, for choosing a replacement root.
+/// Breadth-first so shallow roots stay available even when a deep branch hits the limit.
+#[tauri::command]
+pub fn vol_folder_paths(image: String) -> Result<Vec<Vec<String>>, String> {
+    const LIMIT: usize = 600;
+    let vol = cmd!(Volume::open(Path::new(&image)))?;
+    let mut out = Vec::new();
+    let mut queue: Vec<(DirId, Vec<String>)> = vec![(DirId::ROOT, Vec::new())];
+    while let Some((dir, prefix)) = queue.first().cloned() {
+        queue.remove(0);
+        let listing = vol.read_dir(dir).map_err(|e| e.to_string())?;
+        for entry in listing.entries {
+            if entry.file_type != FileType::Directory || out.len() >= LIMIT {
+                continue;
+            }
+            let mut path = prefix.clone();
+            path.push(entry.name.as_str().to_string());
+            out.push(path.clone());
+            let child = vol.open_dir(dir, &entry.name).map_err(|e| e.to_string())?;
+            queue.push((child, path));
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct LabelRoot {
+    pub label: String,
+    /// Folder names from the volume root that stand in for the disk with this label.
+    pub path: Vec<String>,
+}
+
+/// `remap_root` is the folder bank paths are relative to. It may be shallower than
+/// `dir_path` (or empty for the disk root). When omitted it defaults to `dir_path`.
 #[tauri::command]
 pub fn vol_reset_banks(
     image: String,
     dir_path: Vec<String>,
     override_labels: bool,
+    label_roots: Vec<LabelRoot>,
+    remap_root: Option<Vec<String>>,
 ) -> Result<BankResetRow, String> {
     let mut vol = cmd!(GUARD.open_rw(Path::new(&image)))?;
-    let (dir, chain) = resolve_chain(&vol, &dir_path)?;
-    let report =
-        reset_banks_in_folder(&mut vol, dir, &chain, override_labels).map_err(|e| e.to_string())?;
+    let (dir, _) = resolve_chain(&vol, &dir_path)?;
+    let remap_path = remap_root.unwrap_or_else(|| dir_path.clone());
+    let (_, chain) = resolve_chain(&vol, &remap_path)?;
+    let mut roots = std::collections::HashMap::new();
+    for root in &label_roots {
+        let (_, root_chain) = resolve_chain(&vol, &root.path)?;
+        roots.insert(root.label.clone(), root_chain);
+    }
+    let watch = LayoutWatch::start(&vol);
+    let report = reset_banks_with_roots(&mut vol, dir, &chain, override_labels, &roots)
+        .map_err(|e| e.to_string())?;
+    cmd!(watch.finish(&vol))?;
     let folder = dir_path
         .last()
         .cloned()

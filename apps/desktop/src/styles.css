@@ -179,19 +179,28 @@ body {
 }
 
 .command-bar {
+  flex-shrink: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 0.35rem;
-  padding: 0.35rem 0.55rem;
-  min-height: 0;
-}
-
-.command-bar:empty {
-  display: none;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 0.55rem;
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+  background: var(--toolbar);
 }
 
 .command-bar button {
-  min-height: 36px;
+  flex-shrink: 0;
+  min-height: 32px;
+}
+
+.command-hint {
+  color: var(--muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
 }
 
 .empty-state {
@@ -264,7 +273,8 @@ dialog#sheet::backdrop {
   font-size: 0.85rem;
 }
 
-#sheet-fields input {
+#sheet-fields input,
+#sheet-fields select {
   min-height: 44px;
   font: inherit;
   padding: 0.4rem 0.5rem;
@@ -346,6 +356,13 @@ dialog#sheet::backdrop {
 .breadcrumbs:empty,
 .pane-meta:empty {
   display: none;
+}
+
+.breadcrumbs button + button::before {
+  content: "/";
+  margin-right: 0.35rem;
+  color: var(--muted);
+  font-weight: 400;
 }
 
 button,
@@ -599,21 +616,83 @@ input[type="number"] {
 }
 
 #status-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
   min-height: 1.7rem;
-  padding: 0.3rem 0.85rem;
+  padding: 0.3rem 0.55rem 0.3rem 0.85rem;
   font-size: 0.78rem;
   background: var(--status);
   border-top: 1px solid var(--line);
   color: var(--muted);
 }
 
-#status-bar:empty::before {
+#status-text {
+  flex: 1;
+  margin: 0;
+  min-width: 0;
+}
+
+#status-text:empty::before {
   content: "Open an image or a Zulu card in either pane.";
+}
+
+#about-btn {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0.2rem 0.55rem;
+  font: inherit;
+  font-size: 0.78rem;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+}
+
+#about-btn:hover {
+  background: var(--hover);
 }
 
 #status-bar.error {
   background: var(--danger-bg);
   color: var(--danger);
+}
+
+#status-bar.error #status-text {
+  color: var(--danger);
+}
+
+#status-bar.busy #status-text {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.about-body {
+  max-height: min(22rem, 60vh);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.about-body p {
+  margin: 0;
+}
+
+.about-body strong {
+  font-weight: 650;
+}
+
+body.busy {
+  cursor: progress;
+}
+
+body.busy .command-bar button,
+body.busy .disk-head button {
+  pointer-events: none;
+  opacity: 0.55;
 }
 
 @media (max-width: 860px) {
@@ -653,8 +732,6 @@ input[type="number"] {
   .command-bar {
     position: sticky;
     bottom: 0;
-    background: var(--panel);
-    border-top: 1px solid var(--line);
     z-index: 2;
   }
 

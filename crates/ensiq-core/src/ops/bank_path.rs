@@ -181,6 +181,51 @@ pub struct BankResetReport {
     pub other_labels: Vec<String>,
 }
 
+/// A disk label that banks name and that is not this disk's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankLabelUse {
+    pub label: String,
+    /// Used tracks, over every bank under the folder, that name this label.
+    pub tracks: usize,
+}
+
+/// Labels named by banks in `dir` and below that differ from this disk's label, with the
+/// number of tracks that name each. The user picks a root folder for each before a reset.
+pub fn unmatched_bank_labels(vol: &Volume, dir: DirId) -> Result<Vec<BankLabelUse>, BankPathError> {
+    let (_, disk) = this_disk(vol)?;
+    let mine = disk_text(&disk);
+    let mut banks = Vec::new();
+    collect_banks(vol, dir, &mut banks)?;
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (bank_dir, index) in banks {
+        let entry = vol.entry_at(bank_dir, index)?;
+        let mut block = [0u8; 512];
+        vol.read_block_into(entry.first_block, &mut block)?;
+        let Some(fib_len) = thoralt_fib_len(&block) else {
+            continue;
+        };
+        let index_slots = if fib_len == FIB_LEN_ASR { 12 } else { 6 };
+        for n in 0..THORALT_FIB_COUNT {
+            let off = THORALT_FIB_OFF + n * fib_len;
+            if off + fib_len > block.len() {
+                break;
+            }
+            let fib = &block[off..off + fib_len];
+            if read_fib_path(fib, index_slots).is_empty() {
+                continue;
+            }
+            let stored = read_disk_name(fib);
+            if !stored.is_empty() && stored != mine {
+                *counts.entry(stored).or_default() += 1;
+            }
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(label, tracks)| BankLabelUse { label, tracks })
+        .collect())
+}
+
 /// Point every bank in `dir` and its subfolders at this disk.
 /// `chain` is the path from the volume root to `dir`, the folder those banks treat as their root.
 /// A track that already starts with that folder's own slot keeps it and gains only the
@@ -194,6 +239,20 @@ pub fn reset_banks_in_folder(
     dir: DirId,
     chain: &[u8],
     override_labels: bool,
+) -> Result<BankResetReport, BankPathError> {
+    reset_banks_with_roots(vol, dir, chain, override_labels, &HashMap::new())
+}
+
+/// [`reset_banks_in_folder`] with a root folder per disk label. A track whose label is in
+/// `roots` has its slots counted from that folder (given as slots from the volume root).
+/// It is rewritten only when that folder holds a file at the path; otherwise it is counted
+/// as skipped and left as it was. Labels without a root behave as before.
+pub fn reset_banks_with_roots(
+    vol: &mut Volume,
+    dir: DirId,
+    chain: &[u8],
+    override_labels: bool,
+    roots: &HashMap<String, Vec<u8>>,
 ) -> Result<BankResetReport, BankPathError> {
     let (device, disk) = this_disk(vol)?;
     let mut banks = Vec::new();
@@ -212,6 +271,7 @@ pub fn reset_banks_in_folder(
             &disk,
             chain,
             override_labels,
+            roots,
             &mut report.other_labels,
         )?;
         report.patched += patched;
@@ -229,6 +289,7 @@ fn reset_one(
     disk: &[u8; DISK_NAME_LEN],
     chain: &[u8],
     override_labels: bool,
+    roots: &HashMap<String, Vec<u8>>,
     other_labels: &mut Vec<String>,
 ) -> Result<(usize, usize), BankPathError> {
     let entry = vol.entry_at(dir, index)?;
@@ -252,11 +313,22 @@ fn reset_one(
         if path.is_empty() {
             continue;
         }
+        let stored = read_disk_name(&block[off..off + fib_len]);
+        if let Some(root) = roots.get(&stored) {
+            // The user named the folder that stands in for this disk label.
+            let rooted = reroot_path(&path, root, true);
+            let Some(found) = path_ending_on_file(vol, &rooted, index_slots) else {
+                skipped += 1;
+                continue;
+            };
+            write_fib_target(&mut block[off..off + fib_len], index_slots, device, disk, &found);
+            patched += 1;
+            continue;
+        }
         let Some(chosen) = choose_reset_path(vol, &path, chain, index_slots) else {
             skipped += 1;
             continue;
         };
-        let stored = read_disk_name(&block[off..off + fib_len]);
         if !override_labels && !stored.is_empty() && stored != disk_text(disk) {
             if !other_labels.iter().any(|label| label == &stored) {
                 other_labels.push(stored);
@@ -419,8 +491,9 @@ pub(crate) fn rewrite_bank_slot_paths(
     Ok(patched)
 }
 
-/// Banks copied onto `vol`. A track is rewritten only when its 7-character name is the
-/// source disk's name. Slot prefixes follow `replacements`, and the track then names `vol`.
+/// Banks copied onto `vol`. A track whose path was part of the copy is rewritten to
+/// name `vol` (even when the FIB still says an old floppy label such as ASRBOOT).
+/// A track that names another disk and whose path was not copied is left alone.
 pub(crate) fn rewrite_copied_banks(
     vol: &mut Volume,
     banks: &[(DirId, u8)],
@@ -499,11 +572,18 @@ fn retarget_one(
         if raw.is_empty() {
             continue;
         }
-        if only_matches && read_disk_name(&block[off..off + fib_len]) != expected {
-            continue;
-        }
-        let path = match apply_replacements(&raw, replacements) {
-            Some(next) => next,
+        // Banks often still name an old floppy (ASRBOOT) while the files live on the
+        // volume we copied from. On a cross-disk copy (`expected_label` set), a path we
+        // just brought along is retargeted even when the FIB label differs. Same-volume
+        // slot rewrites still require the FIB to name this disk, so a track that truly
+        // points at another disk is left alone.
+        let fib_name = read_disk_name(&block[off..off + fib_len]);
+        let replaced = apply_replacements(&raw, replacements);
+        let from_other_disk = expected_label.is_some();
+        let path = match replaced {
+            Some(next) if from_other_disk || fib_name == expected || !only_matches => next,
+            Some(_) => continue,
+            None if only_matches && fib_name != expected => continue,
             None if only_matches && !replacements.is_empty() => continue,
             None => path_through_file(vol, &raw),
         };

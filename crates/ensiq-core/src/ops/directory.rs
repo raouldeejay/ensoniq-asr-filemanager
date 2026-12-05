@@ -15,21 +15,53 @@ pub struct DirectoryRepair {
 ///
 /// A filler slot has type `0x01` and no letter in its name. A real OS file,
 /// whose name has a letter, stays. The file map is not rewritten.
+///
+/// Parent-link bytes 16–17 mean different things by link shape (volume metadata only;
+/// not import source):
+/// - name `..` (ASR-HD): parent directory length (`2`) — leave contiguous alone
+/// - any other name (CDR/ISO): this folder's slot index in its parent
+///
+/// The parent-link **name** is normalized to the parent folder's catalog name, or the
+/// volume's 7-character disk label when the parent is the volume root, so the link
+/// shows location on both HD and CD trees.
 pub fn repair_directory(vol: &mut Volume) -> Result<DirectoryRepair, VolumeError> {
     let mut report = DirectoryRepair {
         parents: 0,
         junk_slots: 0,
         directories: 0,
     };
+    let root_name = root_parent_name(vol)?;
     let mut seen = Vec::new();
-    walk(vol, DirId::ROOT, DirId::ROOT.0, &mut seen, &mut report)?;
+    walk(
+        vol,
+        DirId::ROOT,
+        DirId::ROOT.0,
+        &root_name,
+        &root_name,
+        None,
+        &mut seen,
+        &mut report,
+    )?;
     Ok(report)
+}
+
+/// Seven-character volume label used as the parent-link name for root children.
+fn root_parent_name(vol: &Volume) -> Result<String, VolumeError> {
+    let identity = vol.identity()?;
+    Ok(String::from_utf8_lossy(&identity.volume_label[..7])
+        .trim_end_matches([' ', '\0'])
+        .to_string())
 }
 
 fn walk(
     vol: &mut Volume,
     dir: DirId,
     parent_block: u32,
+    // Catalog name written into this folder's parent link (parent folder, or disk label at root).
+    parent_name: &str,
+    // This folder's catalog name — passed to children as their parent-link name.
+    this_name: &str,
+    child_slot: Option<u8>,
     seen: &mut Vec<u32>,
     report: &mut DirectoryRepair,
 ) -> Result<(), VolumeError> {
@@ -41,18 +73,12 @@ fn walk(
     if dir != DirId::ROOT {
         let raw = slot(&slots, 0);
         if raw[1] == 0x08 {
-            let current = u32::from_be_bytes([raw[18], raw[19], raw[20], raw[21]]);
-            // The reference disks record the parent's length (2 blocks) in every parent link.
-            let length = u16::from_be_bytes([raw[16], raw[17]]);
-            if current != parent_block || length != 2 {
-                let mut fixed = raw;
-                fixed[16..18].copy_from_slice(&2u16.to_be_bytes());
-                fixed[18..22].copy_from_slice(&parent_block.to_be_bytes());
+            if let Some(fixed) =
+                repair_parent_link(&raw, parent_block, parent_name, child_slot.expect("child slot"))
+            {
                 vol.write_dir_entry_raw(dir, 0, &fixed)?;
                 write_slot(&mut slots, 0, &fixed);
-                if current != parent_block {
-                    report.parents += 1;
-                }
+                report.parents += 1;
             }
         }
     }
@@ -67,7 +93,17 @@ fn walk(
         if raw[1] == 0x02 {
             let child = u32::from_be_bytes([raw[18], raw[19], raw[20], raw[21]]);
             if child != 0 {
-                walk(vol, DirId(child), dir.0, seen, report)?;
+                let child_name = name_from_raw(&raw);
+                walk(
+                    vol,
+                    DirId(child),
+                    dir.0,
+                    this_name,
+                    &child_name,
+                    Some(index as u8),
+                    seen,
+                    report,
+                )?;
             }
         }
     }
@@ -78,6 +114,54 @@ fn walk(
         report.directories += 1;
     }
     Ok(())
+}
+
+fn name_from_raw(raw: &[u8; DIR_ENTRY_LEN]) -> String {
+    String::from_utf8_lossy(&raw[2..14])
+        .trim_end_matches([' ', '\0'])
+        .to_string()
+}
+
+fn is_dot_dot_name(raw: &[u8; DIR_ENTRY_LEN]) -> bool {
+    name_from_raw(raw) == ".."
+}
+
+/// Returns a rewritten parent-link entry when something needs fixing.
+fn repair_parent_link(
+    raw: &[u8; DIR_ENTRY_LEN],
+    parent_block: u32,
+    parent_name: &str,
+    child_slot: u8,
+) -> Option<[u8; DIR_ENTRY_LEN]> {
+    let current = u32::from_be_bytes([raw[18], raw[19], raw[20], raw[21]]);
+    let contiguous = u16::from_be_bytes([raw[16], raw[17]]);
+    let hd_style = is_dot_dot_name(raw);
+    let want_contiguous = if hd_style {
+        2u16
+    } else {
+        child_slot as u16
+    };
+    let want_name = parent_name;
+    let name_ok = name_from_raw(raw) == want_name;
+    let contiguous_ok = contiguous == want_contiguous;
+    let block_ok = current == parent_block;
+    if name_ok && contiguous_ok && block_ok {
+        return None;
+    }
+    let mut fixed = *raw;
+    write_parent_name(&mut fixed, want_name);
+    fixed[16..18].copy_from_slice(&want_contiguous.to_be_bytes());
+    fixed[18..22].copy_from_slice(&parent_block.to_be_bytes());
+    Some(fixed)
+}
+
+fn write_parent_name(raw: &mut [u8; DIR_ENTRY_LEN], name: &str) {
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(12);
+    raw[2..2 + n].copy_from_slice(&bytes[..n]);
+    for b in &mut raw[2 + n..14] {
+        *b = b' ';
+    }
 }
 
 /// An empty slot is all zero, nothing follows the last slot, and the directory ends in `DR`.

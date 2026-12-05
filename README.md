@@ -109,3 +109,5 @@ Use these for manual acceptance only — not linked in CI:
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+
+See [docs/LICENSING.md](docs/LICENSING.md) for credits, prior-art notes, and commercial/open-core intent. The desktop app **About** control shows the same summary.
